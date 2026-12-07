@@ -268,11 +268,13 @@ fn effective_identity(
     identity
 }
 
-/// The licence token on a request: `X-Tenant-Id: Bearer <token>` first (the
-/// estate's east-west convention, and what the w2v callers send), else
-/// `Authorization: Bearer <token>`. Mirrors `licence.rs` in mlx_inference.
+/// The licence token on a request: `Authorization: Bearer <token>` first — the
+/// platform/edge path, where the ingress forwards the caller's Keycloak JWT.
+/// Else `X-Tenant-Id: Bearer <token>`, the estate's east-west convention (what
+/// the w2v callers send) and the fallback. Mirrors `licence.rs` in
+/// mlx_inference.
 pub fn presented_token(headers: &HeaderMap) -> Option<String> {
-    for name in ["x-tenant-id", "authorization"] {
+    for name in ["authorization", "x-tenant-id"] {
         if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
             let token = raw
                 .trim()
@@ -302,18 +304,18 @@ mod tests {
     }
 
     #[test]
-    fn x_tenant_id_wins_over_authorization() {
+    fn authorization_wins_over_x_tenant_id() {
         let h = headers(&[
             ("x-tenant-id", "Bearer estate-token"),
             ("authorization", "Bearer keycloak-jwt"),
         ]);
-        assert_eq!(presented_token(&h).as_deref(), Some("estate-token"));
+        assert_eq!(presented_token(&h).as_deref(), Some("keycloak-jwt"));
     }
 
     #[test]
-    fn authorization_is_the_fallback() {
-        let h = headers(&[("authorization", "Bearer jwt")]);
-        assert_eq!(presented_token(&h).as_deref(), Some("jwt"));
+    fn x_tenant_id_is_the_fallback() {
+        let h = headers(&[("x-tenant-id", "Bearer estate-token")]);
+        assert_eq!(presented_token(&h).as_deref(), Some("estate-token"));
     }
 
     #[test]
