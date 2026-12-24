@@ -207,14 +207,18 @@ impl Jobs {
         row.try_get::<String, _>("id")
     }
 
-    pub async fn get(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+    /// Read one job as `tenant_id` sees it: a row created by another tenant is
+    /// indistinguishable from one that does not exist.
+    pub async fn get(&self, id: &str, tenant_id: &str) -> Result<Option<JobView>, sqlx::Error> {
         let row = sqlx::query(
             "SELECT id, kind, status, result, error, cancel_requested,
                     created_at, started_at, finished_at
                FROM async_job
-              WHERE id = $1 AND (expires_at IS NULL OR expires_at >= $2)",
+              WHERE id = $1 AND tenant_id = $2
+                AND (expires_at IS NULL OR expires_at >= $3)",
         )
         .bind(id)
+        .bind(tenant_id)
         .bind(now_secs())
         .fetch_optional(&self.pool)
         .await?;
@@ -234,25 +238,30 @@ impl Jobs {
         })
     }
 
-    pub async fn cancel(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+    /// Cancel a queued job, or flag a running one for its worker to discard.
+    /// Scoped to `tenant_id`: another tenant's job is untouched and reads as
+    /// missing (`None`).
+    pub async fn cancel(&self, id: &str, tenant_id: &str) -> Result<Option<JobView>, sqlx::Error> {
         let now = now_secs();
         let expires = now + self.retention.as_secs() as i64;
         sqlx::query(
             "UPDATE async_job
                 SET status = 'cancelled', finished_at = $2, expires_at = $3
-              WHERE id = $1 AND status = 'queued'",
+              WHERE id = $1 AND tenant_id = $4 AND status = 'queued'",
         )
         .bind(id)
         .bind(now)
         .bind(expires)
+        .bind(tenant_id)
         .execute(&self.pool)
         .await?;
         let running = sqlx::query(
             "UPDATE async_job SET cancel_requested = true
-              WHERE id = $1 AND status = 'running'
+              WHERE id = $1 AND tenant_id = $2 AND status = 'running'
              RETURNING id",
         )
         .bind(id)
+        .bind(tenant_id)
         .fetch_optional(&self.pool)
         .await?;
         if running.is_some()
@@ -260,7 +269,7 @@ impl Jobs {
         {
             flag.store(true, Ordering::Relaxed);
         }
-        self.get(id).await
+        self.get(id, tenant_id).await
     }
 
     pub async fn claim(&self) -> Result<Option<ClaimedJob>, sqlx::Error> {
@@ -462,7 +471,8 @@ pub fn start(app: Arc<AppState>) {
 }
 
 /// `POST /v1/jobs` — authenticated with the same identity gate as
-/// transcription; the tenant is stored with the job for attribution.
+/// transcription; the tenant is stored with the job for attribution and
+/// scopes every later read or cancel.
 pub async fn create(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -501,17 +511,17 @@ pub async fn create(
     }
 }
 
-/// `GET /v1/jobs/{id}`.
+/// `GET /v1/jobs/{id}` — scoped to the authenticated caller's tenant.
 pub async fn get(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    let _identity = st.gate.authenticate(&headers).await?;
+    let identity = st.gate.authenticate(&headers).await?;
     let Some(jobs) = st.jobs.clone() else {
         return Ok(AppError::JobsNotConfigured.into_response());
     };
-    match jobs.get(&id).await {
+    match jobs.get(&id, &identity.tenant_id).await {
         Ok(Some(view)) => Ok(axum::Json(view.to_json()).into_response()),
         Ok(None) => Err(AppError::BadRequest(
             "no such job, or it has expired".into(),
@@ -523,17 +533,18 @@ pub async fn get(
     }
 }
 
-/// `DELETE /v1/jobs/{id}` — cancel a queued job or abort a running decode.
+/// `DELETE /v1/jobs/{id}` — cancel a queued job or abort a running decode;
+/// scoped to the authenticated caller's tenant.
 pub async fn cancel(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    let _identity = st.gate.authenticate(&headers).await?;
+    let identity = st.gate.authenticate(&headers).await?;
     let Some(jobs) = st.jobs.clone() else {
         return Ok(AppError::JobsNotConfigured.into_response());
     };
-    match jobs.cancel(&id).await {
+    match jobs.cancel(&id, &identity.tenant_id).await {
         Ok(Some(view)) => Ok(axum::Json(view.to_json()).into_response()),
         Ok(None) => Err(AppError::BadRequest(
             "no such job, or it has expired".into(),
@@ -557,5 +568,79 @@ mod tests {
             vec!["transcription".to_string()]
         );
         assert!(kinds_from(Some("ocr")).is_empty());
+    }
+
+    /// DB-backed fixture: `JOBS_TEST_DATABASE_URL` names the Postgres the
+    /// scoping test runs against. In CI it is required (a missing URL must
+    /// not read as a green skip); a bare local run without a database skips
+    /// and says so.
+    async fn test_jobs() -> Option<Jobs> {
+        let url = match std::env::var("JOBS_TEST_DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => url,
+            _ => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "JOBS_TEST_DATABASE_URL must be set in CI (the tenant-scoping test needs Postgres)"
+                );
+                eprintln!("skipping DB-backed jobs test: JOBS_TEST_DATABASE_URL is unset");
+                return None;
+            }
+        };
+        Jobs::connect(
+            &url,
+            kinds_from(None),
+            Duration::from_secs(3600),
+            Duration::from_secs(480),
+        )
+        .await
+        .map(Some)
+        .unwrap_or_else(|err| panic!("connect the test database: {err}"))
+    }
+
+    #[tokio::test]
+    async fn jobs_are_scoped_to_their_tenant() {
+        let Some(jobs) = test_jobs().await else {
+            return;
+        };
+        sqlx::query("DELETE FROM async_job WHERE tenant_id IN ('tenant-a', 'tenant-b')")
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
+        let id = jobs
+            .enqueue(KIND_TRANSCRIPTION, r#"{"audio_base64":"AA=="}"#, "tenant-a")
+            .await
+            .expect("enqueue");
+
+        assert!(
+            jobs.get(&id, "tenant-a").await.expect("get").is_some(),
+            "the owning tenant reads its job"
+        );
+        assert!(
+            jobs.get(&id, "tenant-b").await.expect("get").is_none(),
+            "another tenant cannot read the job"
+        );
+        assert!(
+            jobs.cancel(&id, "tenant-b")
+                .await
+                .expect("cancel")
+                .is_none(),
+            "another tenant cannot cancel the job"
+        );
+        assert_eq!(
+            jobs.get(&id, "tenant-a")
+                .await
+                .expect("get")
+                .expect("row")
+                .status,
+            "queued",
+            "the foreign cancel changed nothing"
+        );
+
+        let cancelled = jobs
+            .cancel(&id, "tenant-a")
+            .await
+            .expect("cancel")
+            .expect("row");
+        assert_eq!(cancelled.status, "cancelled");
     }
 }
