@@ -36,6 +36,25 @@ pub struct Config {
     /// present but the flag is not set, so the service resolves identity and
     /// stops there. Read so the log line can say which mode it is in.
     pub entitlement_gate_enabled: bool,
+    /// `ASR_REQUEST_TIMEOUT_SECS`: server-side ceiling for one transcription
+    /// (sync request and async job). Previously there was none, so a timed-out
+    /// caller left whisper.cpp running. Default 480 s: below the 540 s Envoy
+    /// /asr/ route timeout (480 + 60) and the 600 s strata transcribe caller.
+    pub request_timeout_secs: u64,
+    /// `GPU_LOCK_FILE`: shared mini2 GPU admission lock (e.g.
+    /// `/tmp/mini2-gpu.lock`); unset disables the lock.
+    pub gpu_lock_file: Option<String>,
+    /// `GPU_LOCK_WAIT_SECS`: bounded wait for the shared GPU lock (default 60).
+    pub gpu_lock_wait_secs: u64,
+    /// `JOBS_DATABASE_URL`: this service's own Postgres database for async
+    /// transcription jobs; unset disables the job surface.
+    pub jobs_database_url: Option<String>,
+    /// `ASYNC_JOBS_KINDS` (default `transcription`).
+    pub jobs_kinds: Vec<String>,
+    /// `JOBS_RETENTION_SECS` (default 3600).
+    pub jobs_retention_secs: u64,
+    /// `JOBS_TIMEOUT_ASR_SECS` (default `ASR_REQUEST_TIMEOUT_SECS`).
+    pub jobs_timeout_secs: u64,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -74,6 +93,19 @@ impl Config {
             );
         }
 
+        let request_timeout_secs = var("ASR_REQUEST_TIMEOUT_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(480);
+        let jobs_timeout_secs = var("JOBS_TIMEOUT_ASR_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(request_timeout_secs);
+        let jobs_retention_secs = var("JOBS_RETENTION_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(3600);
+
         Ok(Self {
             bind_addr,
             model_path: PathBuf::from(model_path),
@@ -101,6 +133,17 @@ impl Config {
             entitlement_gate_enabled: var("W2V_LICENSE_GATE_ENABLED")
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+            request_timeout_secs,
+            gpu_lock_file: var("GPU_LOCK_FILE"),
+            gpu_lock_wait_secs: var("GPU_LOCK_WAIT_SECS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(60),
+            jobs_database_url: var("JOBS_DATABASE_URL"),
+            jobs_kinds: var("ASYNC_JOBS_KINDS")
+                .map(|v| crate::jobs::kinds_from(Some(&v)))
+                .unwrap_or_else(|| crate::jobs::kinds_from(None)),
+            jobs_retention_secs,
+            jobs_timeout_secs,
         })
     }
 }

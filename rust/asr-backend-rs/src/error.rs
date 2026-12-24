@@ -47,6 +47,11 @@ pub enum AppError {
     #[error("{0}")]
     ServiceUnavailable(String),
 
+    /// 504 — the server-side transcription ceiling elapsed or the decode was
+    /// cancelled (caller disconnect / job cancel).
+    #[error("{0}")]
+    GatewayTimeout(String),
+
     /// 500 — anything else.
     #[error("{0}")]
     Internal(String),
@@ -59,6 +64,7 @@ impl AppError {
             Self::AuthenticationRequired | Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::GatewayTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -71,6 +77,7 @@ impl AppError {
             Self::InvalidToken(_) => "INVALID_TOKEN",
             Self::TooManyRequests { .. } => "RATE_LIMITED",
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
+            Self::GatewayTimeout(_) => "TIMEOUT",
             Self::Internal(_) => "INTERNAL_SERVER_ERROR",
         }
     }
