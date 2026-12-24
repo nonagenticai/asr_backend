@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -467,14 +466,12 @@ pub fn start(app: Arc<AppState>) {
 pub async fn create(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    axum::Json(request): axum::Json<Value>,
 ) -> Result<Response, AppError> {
     let identity = st.gate.authenticate(&headers).await?;
     let Some(jobs) = st.jobs.clone() else {
         return Ok(AppError::JobsNotConfigured.into_response());
     };
-    let request: Value = serde_json::from_slice(&body)
-        .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
     let kind = request
         .get("kind")
         .and_then(Value::as_str)
