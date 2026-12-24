@@ -169,7 +169,8 @@ fn run_blocking(
     // disconnect, or DELETE /v1/jobs/{id} on a running job sets the flag and
     // the decode stops instead of burning the GPU for a result nobody wants.
     let abort_flag = Arc::clone(&cancel);
-    params.set_abort_callback_safe(Some(move || abort_flag.load(Ordering::Relaxed)));
+    let abort_callback = move || -> bool { abort_flag.load(Ordering::Relaxed) };
+    params.set_abort_callback_safe(abort_callback);
 
     if let Err(e) = state.full(params, audio) {
         if cancel.load(Ordering::Relaxed) {
