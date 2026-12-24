@@ -471,9 +471,7 @@ pub async fn create(
 ) -> Result<Response, AppError> {
     let identity = st.gate.authenticate(&headers).await?;
     let Some(jobs) = st.jobs.clone() else {
-        return Ok(
-            AppError::ServiceUnavailable("Async jobs are not configured".into()).into_response(),
-        );
+        return Ok(AppError::JobsNotConfigured.into_response());
     };
     let request: Value = serde_json::from_slice(&body)
         .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
@@ -514,9 +512,7 @@ pub async fn get(
 ) -> Result<Response, AppError> {
     let _identity = st.gate.authenticate(&headers).await?;
     let Some(jobs) = st.jobs.clone() else {
-        return Ok(
-            AppError::ServiceUnavailable("Async jobs are not configured".into()).into_response(),
-        );
+        return Ok(AppError::JobsNotConfigured.into_response());
     };
     match jobs.get(&id).await {
         Ok(Some(view)) => Ok(axum::Json(view.to_json()).into_response()),
@@ -538,9 +534,7 @@ pub async fn cancel(
 ) -> Result<Response, AppError> {
     let _identity = st.gate.authenticate(&headers).await?;
     let Some(jobs) = st.jobs.clone() else {
-        return Ok(
-            AppError::ServiceUnavailable("Async jobs are not configured".into()).into_response(),
-        );
+        return Ok(AppError::JobsNotConfigured.into_response());
     };
     match jobs.cancel(&id).await {
         Ok(Some(view)) => Ok(axum::Json(view.to_json()).into_response()),

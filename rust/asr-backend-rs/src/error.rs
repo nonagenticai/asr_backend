@@ -47,6 +47,11 @@ pub enum AppError {
     #[error("{0}")]
     ServiceUnavailable(String),
 
+    /// 503 — the async job surface is not configured on this host (`JOBS_DATABASE_URL`
+    /// unset). Its own code lets a caller fall back to the synchronous route.
+    #[error("Async jobs are not configured")]
+    JobsNotConfigured,
+
     /// 504 — the server-side transcription ceiling elapsed or the decode was
     /// cancelled (caller disconnect / job cancel).
     #[error("{0}")]
@@ -63,7 +68,9 @@ impl AppError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::AuthenticationRequired | Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServiceUnavailable(_) | Self::JobsNotConfigured => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::GatewayTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -77,6 +84,7 @@ impl AppError {
             Self::InvalidToken(_) => "INVALID_TOKEN",
             Self::TooManyRequests { .. } => "RATE_LIMITED",
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
+            Self::JobsNotConfigured => "jobs_not_configured",
             Self::GatewayTimeout(_) => "TIMEOUT",
             Self::Internal(_) => "INTERNAL_SERVER_ERROR",
         }
@@ -86,6 +94,7 @@ impl AppError {
         match self {
             Self::TooManyRequests { retry_after_s, .. } => Some(*retry_after_s),
             Self::ServiceUnavailable(_) => Some(30),
+            Self::JobsNotConfigured => None,
             _ => None,
         }
     }
@@ -191,5 +200,8 @@ mod tests {
             Some(30)
         );
         assert_eq!(AppError::BadRequest("x".into()).retry_after(), None);
+        assert_eq!(AppError::JobsNotConfigured.status().as_u16(), 503);
+        assert_eq!(AppError::JobsNotConfigured.code(), "jobs_not_configured");
+        assert_eq!(AppError::JobsNotConfigured.retry_after(), None);
     }
 }
