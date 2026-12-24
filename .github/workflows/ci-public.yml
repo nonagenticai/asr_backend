@@ -69,6 +69,54 @@ jobs:
       - name: scan tracked files
         run: bash scripts/ci/no-private-refs.sh
 
+  # The Rust server lived outside CI: only the Python service was tested here, and
+  # rust/asr-backend-rs was compiled solely by server-build.yml (macOS, manual/tag).
+  # This job is the Linux gate the crate was written for: `--no-default-features`
+  # builds whisper.cpp for CPU (no Metal on a hosted runner) and the unit tests
+  # exercise the HTTP/job/auth surface without the accelerator. A throwaway
+  # Postgres 19 is provided for DB-backed job tests via JOBS_TEST_DATABASE_URL.
+  rust:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      JOBS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/app_ci
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: start Postgres 19 for the jobs tests
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name ci-pg-rust \
+            -e POSTGRES_PASSWORD=postgres --shm-size=1g \
+            -p 127.0.0.1:5432:5432 \
+            postgres:19 -c fsync=off -c max_connections=300
+          for _ in $(seq 1 60); do
+            docker exec ci-pg-rust pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec ci-pg-rust pg_isready -h 127.0.0.1 -U postgres
+          docker exec ci-pg-rust psql -U postgres -q -c 'CREATE DATABASE app_ci'
+
+      - name: Format
+        working-directory: rust/asr-backend-rs
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: rust/asr-backend-rs
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
+      - name: Tests
+        working-directory: rust/asr-backend-rs
+        run: cargo test --locked --no-default-features
+
   checks:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
