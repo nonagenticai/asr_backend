@@ -1,0 +1,561 @@
+//! Async transcription jobs: the same Postgres-backed contract the
+//! `mlx-inference-server` hosts expose (`POST /v1/jobs`, `GET /v1/jobs/{id}`,
+//! `DELETE /v1/jobs/{id}`), with this service's own kind and input.
+//!
+//! `POST /v1/jobs` body:
+//! ```json
+//! {"kind":"transcription","input":{
+//!   "audio_base64":"...", "filename":"clip.mp3",
+//!   "language":"en", "prompt":"...",
+//!   "word_timestamps":true, "return_srt":false
+//! }}
+//! ```
+//! Jobs run to completion under `JOBS_TIMEOUT_ASR_SECS` (default = the sync
+//! `ASR_REQUEST_TIMEOUT_SECS`, 480 s) and store the HTTP answer, so
+//! `GET /v1/jobs/{id}` result is `{status, content_type, body_base64}` where
+//! the decoded body is the `/api/transcribe` JSON plus an OpenAI `usage` block.
+//! A running job honours `DELETE` through a shared cancel flag that aborts the
+//! whisper.cpp decode. Jobs live in this service's own database
+//! (`JOBS_DATABASE_URL`); unset disables the job surface.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use sqlx::Row;
+use sqlx::postgres::{PgPool, PgPoolOptions};
+
+use crate::error::AppError;
+use crate::routes::{AppState, transcribe_audio};
+use crate::whisper::TranscribeOptions;
+
+pub const KIND_TRANSCRIPTION: &str = "transcription";
+
+const SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS async_job (
+    id text PRIMARY KEY DEFAULT (gen_random_uuid()::text),
+    kind text NOT NULL,
+    status text NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled')),
+    input text NOT NULL,
+    result text,
+    error text,
+    tenant_id text NOT NULL,
+    cancel_requested boolean NOT NULL DEFAULT false,
+    created_at bigint NOT NULL,
+    started_at bigint,
+    finished_at bigint,
+    expires_at bigint
+);
+CREATE INDEX IF NOT EXISTS async_job_claim_idx ON async_job (status, kind, created_at);
+";
+
+const MAX_ERROR_CHARS: usize = 2_000;
+const CLEANUP_EVERY: Duration = Duration::from_secs(30);
+
+pub struct Jobs {
+    pool: PgPool,
+    kinds: Vec<String>,
+    retention: Duration,
+    timeout: Duration,
+    /// Cancel flags of the jobs this process is running right now.
+    active: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimedJob {
+    pub id: String,
+    pub kind: String,
+    pub input: String,
+    pub tenant_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobView {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub cancel_requested: bool,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+impl JobView {
+    pub fn to_json(&self) -> Value {
+        let result = self
+            .result
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "status": self.status,
+            "result": result,
+            "error": self.error,
+            "cancel_requested": self.cancel_requested,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        })
+    }
+}
+
+/// Parse `ASYNC_JOBS_KINDS`; defaults to `transcription`.
+pub fn kinds_from(raw: Option<&str>) -> Vec<String> {
+    let mut kinds: Vec<String> = raw
+        .unwrap_or("transcription")
+        .split(',')
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| k == KIND_TRANSCRIPTION)
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Jobs {
+    pub async fn connect(
+        url: &str,
+        kinds: Vec<String>,
+        retention: Duration,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await
+            .map_err(|e| format!("JOBS_DATABASE_URL connect failed: {e}"))?;
+        sqlx::raw_sql(SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("async_job schema failed: {e}"))?;
+        Ok(Self {
+            pool,
+            kinds,
+            retention,
+            timeout,
+            active: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn kinds(&self) -> &[String] {
+        &self.kinds
+    }
+
+    /// Fail rows a previous process left `running`; queued rows stay claimable.
+    pub async fn recover(&self) -> Result<u64, sqlx::Error> {
+        let now = now_secs();
+        let expires = now + self.retention.as_secs() as i64;
+        let res = sqlx::query(
+            "UPDATE async_job
+                SET status = 'failed',
+                    error = COALESCE(error, 'host restarted before the job finished'),
+                    finished_at = $1,
+                    expires_at = $2
+              WHERE status = 'running'",
+        )
+        .bind(now)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn cleanup(&self) -> Result<u64, sqlx::Error> {
+        let res =
+            sqlx::query("DELETE FROM async_job WHERE expires_at IS NOT NULL AND expires_at < $1")
+                .bind(now_secs())
+                .execute(&self.pool)
+                .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn enqueue(
+        &self,
+        kind: &str,
+        input: &str,
+        tenant_id: &str,
+    ) -> Result<String, sqlx::Error> {
+        let row = sqlx::query(
+            "INSERT INTO async_job (kind, input, status, tenant_id, created_at)
+             VALUES ($1, $2, 'queued', $3, $4)
+             RETURNING id",
+        )
+        .bind(kind)
+        .bind(input)
+        .bind(tenant_id)
+        .bind(now_secs())
+        .fetch_one(&self.pool)
+        .await?;
+        row.try_get::<String, _>("id")
+    }
+
+    pub async fn get(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT id, kind, status, result, error, cancel_requested,
+                    created_at, started_at, finished_at
+               FROM async_job
+              WHERE id = $1 AND (expires_at IS NULL OR expires_at >= $2)",
+        )
+        .bind(id)
+        .bind(now_secs())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(JobView {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                status: row.try_get("status")?,
+                result: row.try_get("result")?,
+                error: row.try_get("error")?,
+                cancel_requested: row.try_get("cancel_requested")?,
+                created_at: row.try_get("created_at")?,
+                started_at: row.try_get("started_at")?,
+                finished_at: row.try_get("finished_at")?,
+            }),
+            None => None,
+        })
+    }
+
+    pub async fn cancel(&self, id: &str) -> Result<Option<JobView>, sqlx::Error> {
+        let now = now_secs();
+        let expires = now + self.retention.as_secs() as i64;
+        sqlx::query(
+            "UPDATE async_job
+                SET status = 'cancelled', finished_at = $2, expires_at = $3
+              WHERE id = $1 AND status = 'queued'",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        let running = sqlx::query(
+            "UPDATE async_job SET cancel_requested = true
+              WHERE id = $1 AND status = 'running'
+             RETURNING id",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if running.is_some()
+            && let Some(flag) = self.active.lock().ok().and_then(|m| m.get(id).cloned())
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.get(id).await
+    }
+
+    pub async fn claim(&self) -> Result<Option<ClaimedJob>, sqlx::Error> {
+        let row = sqlx::query(
+            "UPDATE async_job
+                SET status = 'running', started_at = $1
+              WHERE id = (
+                    SELECT id FROM async_job
+                     WHERE status = 'queued' AND kind = ANY($2)
+                     ORDER BY created_at
+                     LIMIT 1
+                     FOR UPDATE SKIP LOCKED
+              )
+             RETURNING id, kind, input, tenant_id",
+        )
+        .bind(now_secs())
+        .bind(&self.kinds)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(ClaimedJob {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                input: row.try_get("input")?,
+                tenant_id: row.try_get("tenant_id")?,
+            }),
+            None => None,
+        })
+    }
+
+    pub async fn finish(
+        &self,
+        id: &str,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let now = now_secs();
+        let expires = now + self.retention.as_secs() as i64;
+        sqlx::query(
+            "UPDATE async_job
+                SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE $2 END,
+                    result = CASE WHEN cancel_requested THEN NULL ELSE $3 END,
+                    error = CASE WHEN cancel_requested THEN 'cancelled by caller' ELSE $4 END,
+                    finished_at = $5,
+                    expires_at = $6
+              WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(result)
+        .bind(error)
+        .bind(now)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Run one claimed job under the job ceiling, store its outcome.
+    pub async fn run_claimed(self: &Arc<Self>, app: &Arc<AppState>, job: ClaimedJob) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut active) = self.active.lock() {
+            active.insert(job.id.clone(), Arc::clone(&cancel));
+        }
+        let outcome =
+            tokio::time::timeout(self.timeout, execute(app, &job, Arc::clone(&cancel))).await;
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&job.id);
+        }
+        match outcome {
+            Err(_) => {
+                cancel.store(true, Ordering::Relaxed);
+                let message = format!("job_timeout: did not finish within {:?}", self.timeout);
+                if let Err(err) = self.finish(&job.id, "failed", None, Some(&message)).await {
+                    tracing::error!(job = %job.id, error = %err, "recording job timeout failed");
+                }
+            }
+            Ok(Err(err)) => {
+                let message: String = err.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                if let Err(db_err) = self.finish(&job.id, "failed", None, Some(&message)).await {
+                    tracing::error!(job = %job.id, error = %db_err, "recording job failure failed");
+                }
+            }
+            Ok(Ok(body)) => {
+                let result = json!({
+                    "status": 200,
+                    "content_type": "application/json",
+                    "body_base64": STANDARD.encode(body),
+                })
+                .to_string();
+                if let Err(err) = self.finish(&job.id, "succeeded", Some(&result), None).await {
+                    tracing::error!(job = %job.id, error = %err, "recording job success failed");
+                }
+            }
+        }
+    }
+}
+
+/// A transcription job's JSON input.
+#[derive(Debug, serde::Deserialize)]
+struct TranscriptionInput {
+    audio_base64: String,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    word_timestamps: Option<bool>,
+    #[serde(default)]
+    return_srt: Option<bool>,
+}
+
+async fn execute(
+    app: &Arc<AppState>,
+    job: &ClaimedJob,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<u8>, AppError> {
+    if job.kind != KIND_TRANSCRIPTION {
+        return Err(AppError::BadRequest(format!(
+            "unsupported job kind: {}",
+            job.kind
+        )));
+    }
+    let input: TranscriptionInput = serde_json::from_str(&job.input)
+        .map_err(|e| AppError::BadRequest(format!("invalid transcription job input: {e}")))?;
+    let raw = STANDARD
+        .decode(input.audio_base64.trim())
+        .map_err(|e| AppError::BadRequest(format!("audio_base64 is not valid base64: {e}")))?;
+    if raw.is_empty() {
+        return Err(AppError::BadRequest("Empty audio payload".into()));
+    }
+    let ext = input
+        .filename
+        .as_deref()
+        .and_then(|f| std::path::Path::new(f).extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_string);
+    let opts = TranscribeOptions {
+        language: input.language,
+        word_timestamps: input.word_timestamps.unwrap_or(true),
+        prompt: input.prompt,
+    };
+    let identity = crate::auth::Identity {
+        tenant_id: job.tenant_id.clone(),
+        licence_id: None,
+    };
+    let result = transcribe_audio(app, &identity, raw, ext, opts, Some(cancel)).await?;
+    let srt = input
+        .return_srt
+        .unwrap_or(false)
+        .then(|| crate::srt::to_srt(&result.segments));
+    let mut value = serde_json::to_value(crate::models::TranscriptionResponse {
+        backend: "whisper-rs".to_string(),
+        model: app.engine.model_name.clone(),
+        language: result.language,
+        duration: result.duration,
+        text: result.text,
+        segments: result.segments,
+        srt,
+    })
+    .map_err(|e| AppError::Internal(format!("encoding the transcript failed: {e}")))?;
+    value["usage"] = json!({"type": "duration", "seconds": result.duration});
+    serde_json::to_vec(&value)
+        .map_err(|e| AppError::Internal(format!("encoding the transcript failed: {e}")))
+}
+
+/// Start the job worker. A no-op when jobs are not configured.
+pub fn start(app: Arc<AppState>) {
+    let Some(jobs) = app.jobs.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Err(err) = jobs.recover().await {
+            tracing::error!(error = %err, "async job recovery failed");
+        }
+        let mut last_cleanup = std::time::Instant::now();
+        loop {
+            match jobs.claim().await {
+                Ok(Some(job)) => jobs.run_claimed(&app, job).await,
+                Ok(None) => {
+                    if last_cleanup.elapsed() >= CLEANUP_EVERY {
+                        last_cleanup = std::time::Instant::now();
+                        if let Err(err) = jobs.cleanup().await {
+                            tracing::warn!(error = %err, "async job cleanup failed");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "async job claim failed");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    });
+}
+
+/// `POST /v1/jobs` — authenticated with the same identity gate as
+/// transcription; the tenant is stored with the job for attribution.
+pub async fn create(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Json(request): axum::Json<Value>,
+) -> Result<Response, AppError> {
+    let identity = st.gate.authenticate(&headers).await?;
+    let Some(jobs) = st.jobs.clone() else {
+        return Ok(AppError::JobsNotConfigured.into_response());
+    };
+    let kind = request
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|k| k.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !jobs.kinds().iter().any(|k| k == &kind) {
+        return Err(AppError::BadRequest(format!(
+            "kind must be one of this host's async job kinds: {}",
+            jobs.kinds().join(", ")
+        )));
+    }
+    let input = request
+        .get("input")
+        .cloned()
+        .ok_or_else(|| AppError::BadRequest("input is required".into()))?;
+    let input_json = serde_json::to_string(&input).unwrap_or_else(|_| "null".to_owned());
+    match jobs.enqueue(&kind, &input_json, &identity.tenant_id).await {
+        Ok(id) => Ok((
+            StatusCode::ACCEPTED,
+            axum::Json(json!({ "id": id, "kind": kind, "status": "queued" })),
+        )
+            .into_response()),
+        Err(err) => {
+            tracing::error!(error = %err, "enqueueing async job failed");
+            Err(AppError::Internal("the job could not be queued".into()))
+        }
+    }
+}
+
+/// `GET /v1/jobs/{id}`.
+pub async fn get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let _identity = st.gate.authenticate(&headers).await?;
+    let Some(jobs) = st.jobs.clone() else {
+        return Ok(AppError::JobsNotConfigured.into_response());
+    };
+    match jobs.get(&id).await {
+        Ok(Some(view)) => Ok(axum::Json(view.to_json()).into_response()),
+        Ok(None) => Err(AppError::BadRequest(
+            "no such job, or it has expired".into(),
+        )),
+        Err(err) => {
+            tracing::error!(error = %err, "reading async job failed");
+            Err(AppError::Internal("the job could not be read".into()))
+        }
+    }
+}
+
+/// `DELETE /v1/jobs/{id}` — cancel a queued job or abort a running decode.
+pub async fn cancel(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let _identity = st.gate.authenticate(&headers).await?;
+    let Some(jobs) = st.jobs.clone() else {
+        return Ok(AppError::JobsNotConfigured.into_response());
+    };
+    match jobs.cancel(&id).await {
+        Ok(Some(view)) => Ok(axum::Json(view.to_json()).into_response()),
+        Ok(None) => Err(AppError::BadRequest(
+            "no such job, or it has expired".into(),
+        )),
+        Err(err) => {
+            tracing::error!(error = %err, "cancelling async job failed");
+            Err(AppError::Internal("the job could not be cancelled".into()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_default_to_transcription_and_reject_unknown() {
+        assert_eq!(kinds_from(None), vec!["transcription".to_string()]);
+        assert_eq!(
+            kinds_from(Some(" transcription, ocr ")),
+            vec!["transcription".to_string()]
+        );
+        assert!(kinds_from(Some("ocr")).is_empty());
+    }
+}

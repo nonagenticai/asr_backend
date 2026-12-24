@@ -12,6 +12,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Semaphore;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -81,6 +82,7 @@ impl Engine {
         &self,
         audio: Vec<f32>,
         opts: TranscribeOptions,
+        cancel: Arc<AtomicBool>,
     ) -> Result<Transcript, AppError> {
         // `acquire()` is held for the whole decode, so the permit count IS the
         // concurrency limit. try_acquire first: a caller that would queue
@@ -111,7 +113,7 @@ impl Engine {
         let duration = audio.len() as f64 / 16_000.0;
 
         let joined = tokio::task::spawn_blocking(move || {
-            let out = run_blocking(&ctx, &audio, &opts, n_threads);
+            let out = run_blocking(&ctx, &audio, &opts, n_threads, cancel);
             drop(permit);
             out
         })
@@ -132,6 +134,7 @@ fn run_blocking(
     audio: &[f32],
     opts: &TranscribeOptions,
     n_threads: i32,
+    cancel: Arc<AtomicBool>,
 ) -> Result<Transcript, AppError> {
     let mut state = ctx
         .create_state()
@@ -162,9 +165,20 @@ fn run_blocking(
         params.set_initial_prompt(prompt);
     }
 
-    state
-        .full(params, audio)
-        .map_err(|e| AppError::Internal(format!("transcription failed: {e}")))?;
+    // whisper.cpp polls this while decoding: a timed-out request, a client
+    // disconnect, or DELETE /v1/jobs/{id} on a running job sets the flag and
+    // the decode stops instead of burning the GPU for a result nobody wants.
+    let abort_flag = Arc::clone(&cancel);
+    params.set_abort_callback_safe(Some(move || abort_flag.load(Ordering::Relaxed)));
+
+    if let Err(e) = state.full(params, audio) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::GatewayTimeout(
+                "transcription was cancelled or timed out".into(),
+            ));
+        }
+        return Err(AppError::Internal(format!("transcription failed: {e}")));
+    }
 
     let language = language_from_state(&state);
     let n_segments = state.full_n_segments();

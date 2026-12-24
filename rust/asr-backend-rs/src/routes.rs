@@ -12,6 +12,8 @@
 //!   route the service was missing entirely.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderMap, header};
@@ -38,6 +40,8 @@ pub struct AppState {
     pub metrics: Metrics,
     /// For `process_start_time_seconds`.
     pub started: std::time::Instant,
+    /// Async transcription jobs (Postgres-backed); `None` when disabled.
+    pub jobs: Option<Arc<crate::jobs::Jobs>>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -52,6 +56,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/transcribe", post(transcribe_api))
         .route("/api/transcribe", post(transcribe_api))
         .route("/v1/audio/transcriptions", post(transcribe_openai))
+        // Async transcription jobs: same contract as the mlx-inference-server
+        // hosts (POST/GET/DELETE /v1/jobs).
+        .route("/v1/jobs", post(crate::jobs::create))
+        .route(
+            "/v1/jobs/{id}",
+            get(crate::jobs::get).delete(crate::jobs::cancel),
+        )
         // The Python route enforced the cap itself and answered 413; axum's
         // body limit answers 413 too, so the caller sees the same code for the
         // same input.
@@ -339,14 +350,94 @@ async fn run(
     opts: TranscribeOptions,
 ) -> Result<Transcript, AppError> {
     let (raw, ext) = form.take_audio()?;
+    transcribe_audio(st, identity, raw, ext, opts, None).await
+}
 
+/// Set the shared cancel flag unless disarmed (covers timeout and the caller
+/// disconnecting: dropping the handler future drops the guard).
+struct CancelGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Decode + transcribe one uploaded clip under the server ceiling
+/// (`ASR_REQUEST_TIMEOUT_SECS`, default 480 s), serialised behind the shared
+/// mini2 GPU lock (`GPU_LOCK_FILE`). `cancel` lets a caller abort the decode
+/// (an async job cancelled via DELETE); without one a fresh flag is made and
+/// set on timeout or caller disconnect.
+pub(crate) async fn transcribe_audio(
+    st: &AppState,
+    identity: &crate::auth::Identity,
+    raw: Vec<u8>,
+    ext: Option<String>,
+    opts: TranscribeOptions,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Transcript, AppError> {
     let audio =
         tokio::task::spawn_blocking(move || crate::audio::decode_to_16k_mono(&raw, ext.as_deref()))
             .await
             .map_err(|e| AppError::Internal(format!("decode task failed: {e}")))??;
 
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(st.config.request_timeout_secs);
+    let _gpu = if let Some(path) = st.config.gpu_lock_file.as_deref() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = Duration::from_secs(st.config.gpu_lock_wait_secs).min(remaining);
+        match crate::gpu_lock::acquire(path, wait).await {
+            Ok(guard) => Some(guard),
+            Err(crate::gpu_lock::GpuLockError::Busy(wait)) => {
+                return Err(AppError::ServiceUnavailable(format!(
+                    "ASR GPU lock busy for {wait:?} ({path})"
+                )));
+            }
+            Err(crate::gpu_lock::GpuLockError::Io(e)) => {
+                return Err(AppError::ServiceUnavailable(format!(
+                    "ASR GPU lock error: {e}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let guard = CancelGuard::new(Arc::clone(&cancel));
     let started = std::time::Instant::now();
-    let result = st.engine.transcribe(audio, opts).await?;
+    let result = match tokio::time::timeout_at(
+        deadline,
+        st.engine.transcribe(audio, opts, Arc::clone(&cancel)),
+    )
+    .await
+    {
+        Ok(Ok(transcript)) => {
+            guard.disarm();
+            transcript
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(AppError::GatewayTimeout(format!(
+                "transcription did not finish within {} s (ASR_REQUEST_TIMEOUT_SECS)",
+                st.config.request_timeout_secs
+            )));
+        }
+    };
     let latency_ms = started.elapsed().as_millis() as u64;
 
     st.metrics.record(result.duration);

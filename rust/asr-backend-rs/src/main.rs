@@ -9,6 +9,8 @@ mod audio;
 mod auth;
 mod config;
 mod error;
+mod gpu_lock;
+mod jobs;
 mod metering;
 mod metrics;
 mod models;
@@ -63,6 +65,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             e
         })?;
 
+    let jobs = match config.jobs_database_url.clone() {
+        Some(url) if !config.jobs_kinds.is_empty() => {
+            match crate::jobs::Jobs::connect(
+                &url,
+                config.jobs_kinds.clone(),
+                std::time::Duration::from_secs(config.jobs_retention_secs),
+                std::time::Duration::from_secs(config.jobs_timeout_secs),
+            )
+            .await
+            {
+                Ok(jobs) => {
+                    tracing::info!(kinds = ?jobs.kinds(), "async transcription jobs enabled");
+                    Some(Arc::new(jobs))
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "async jobs disabled (sync routes unaffected)");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
     let state = Arc::new(AppState {
         metrics: crate::metrics::Metrics::default(),
         started: std::time::Instant::now(),
@@ -73,8 +98,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.auth_delegating_subjects.clone(),
         ),
         config,
+        jobs,
     });
 
+    crate::jobs::start(Arc::clone(&state));
     let app = routes::router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind(&state.config.bind_addr).await?;
     tracing::info!(addr = %state.config.bind_addr, "asr-backend-rs listening");
