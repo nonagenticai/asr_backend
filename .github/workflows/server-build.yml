@@ -1,0 +1,51 @@
+name: Server build
+
+# A deployable macOS arm64 binary for asr-backend-rs. Neither mini has a Rust
+# toolchain; the mini2 service runs the prebuilt `~/Movies/asr_backend/asr-backend-rs`
+# copied by hand. This produces that file on a GitHub-hosted Apple Silicon
+# runner (workflow_dispatch, or a `server-v*` tag), with pinned-toolchain
+# provenance, instead of relying on whichever dev Mac last built it.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "server-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+
+      - name: Assert the runner is Apple Silicon
+        run: |
+          set -euo pipefail
+          uname -m
+          [ "$(uname -m)" = "arm64" ] || { echo "::error::this job must build on arm64"; exit 1; }
+
+      - name: Build
+        working-directory: rust/asr-backend-rs
+        run: cargo build --release --locked
+
+      - name: Verify the binary exists and is an arm64 Mach-O
+        run: |
+          set -euo pipefail
+          bin=rust/asr-backend-rs/target/release/asr-backend-rs
+          test -x "$bin"
+          file "$bin"
+          file "$bin" | grep -q "Mach-O 64-bit executable arm64"
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: asr-backend-rs-darwin-arm64
+          path: rust/asr-backend-rs/target/release/asr-backend-rs
+          if-no-files-found: error
