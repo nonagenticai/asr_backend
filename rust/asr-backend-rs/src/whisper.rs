@@ -129,6 +129,16 @@ impl Engine {
     }
 }
 
+/// The raw whisper.cpp abort callback: `true` aborts the decode.
+///
+/// # Safety
+/// `user_data` must point to an `AtomicBool` that stays alive for the call.
+unsafe extern "C" fn abort_flag_callback(user_data: *mut std::ffi::c_void) -> bool {
+    // SAFETY: the caller passes a pointer to the live `Arc<AtomicBool>` flag.
+    let flag = unsafe { &*user_data.cast::<AtomicBool>() };
+    flag.load(Ordering::Relaxed)
+}
+
 fn run_blocking(
     ctx: &WhisperContext,
     audio: &[f32],
@@ -168,9 +178,23 @@ fn run_blocking(
     // whisper.cpp polls this while decoding: a timed-out request, a client
     // disconnect, or DELETE /v1/jobs/{id} on a running job sets the flag and
     // the decode stops instead of burning the GPU for a result nobody wants.
-    let abort_flag = Arc::clone(&cancel);
-    let abort_callback = move || -> bool { abort_flag.load(Ordering::Relaxed) };
-    params.set_abort_callback_safe(abort_callback);
+    //
+    // NOT `set_abort_callback_safe`: in whisper-rs 0.16.0 that setter boxes the
+    // closure twice (`*mut Box<dyn FnMut() -> bool>`) but installs the
+    // trampoline monomorphised for the concrete closure type `F`, so the
+    // callback reads the fat pointer as `F` (garbage), returns a garbage bool,
+    // and every decode dies with `failed to encode` (-6). The raw callback over
+    // a pointer to the shared flag is sound: `cancel` lives on this frame for
+    // the whole `state.full()` call.
+    //
+    // SAFETY: `cancel` is an `Arc<AtomicBool>` owned by this frame; the pointer
+    // stays valid while `state.full` runs and `params` is consumed by it.
+    unsafe {
+        params.set_abort_callback(Some(abort_flag_callback));
+        params.set_abort_callback_user_data(
+            Arc::as_ptr(&cancel).cast_mut().cast::<std::ffi::c_void>(),
+        );
+    }
 
     if let Err(e) = state.full(params, audio) {
         if cancel.load(Ordering::Relaxed) {
@@ -263,4 +287,21 @@ fn language_from_state(state: &whisper_rs::WhisperState) -> Option<String> {
         return None;
     }
     whisper_rs::get_lang_str(id).map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_raw_abort_callback_reads_the_shared_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let ptr = Arc::as_ptr(&flag).cast_mut().cast::<std::ffi::c_void>();
+        // SAFETY: `flag` is alive for both calls and `ptr` names its AtomicBool.
+        unsafe {
+            assert!(!abort_flag_callback(ptr), "a clear flag continues decoding");
+            flag.store(true, Ordering::Relaxed);
+            assert!(abort_flag_callback(ptr), "a set flag aborts decoding");
+        }
+    }
 }
