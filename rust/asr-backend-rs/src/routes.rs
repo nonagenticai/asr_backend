@@ -86,11 +86,13 @@ async fn health_ready(State(st): State<Arc<AppState>>) -> Json<HealthResponse> {
 
 /// `GET /metrics` — Prometheus scrape, unauthenticated (see `metrics.rs`).
 async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let body = st.metrics.render(
+    let job_snapshot = st.jobs.as_ref().map(|jobs| jobs.metrics().snapshot());
+    let body = st.metrics.render_with_jobs(
         st.started,
         &st.engine.model_name,
         &st.config.service_version,
         &st.config.device,
+        job_snapshot.as_deref(),
     );
     (
         [(
