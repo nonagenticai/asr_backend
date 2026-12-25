@@ -937,7 +937,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_armed_gate_answers_401_without_a_token() {
+    async fn an_armed_entitlement_gate_answers_401_without_a_token() {
         let (base, _hits) = spawn_mock(TENANT, 404, "{}").await;
         let gate = LicenceGate::new(format!("{base}/license/introspect"), true, Vec::new())
             .with_entitlement(policy(&base, &["speech"], &["speech"]));
