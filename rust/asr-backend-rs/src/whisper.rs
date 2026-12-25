@@ -175,7 +175,9 @@ fn run_blocking(
     // died with `failed to encode` (-6); upstream Codeberg PR #278 (the pin in
     // Cargo.toml, asr_backend#20) fixes the trampoline type.
     let cancel_for_callback = cancel.clone();
-    params.set_abort_callback_safe(Some(move || cancel_for_callback.load(Ordering::Relaxed)));
+    let abort_callback: Box<dyn FnMut() -> bool> =
+        Box::new(move || cancel_for_callback.load(Ordering::Relaxed));
+    params.set_abort_callback_safe::<_, Box<dyn FnMut() -> bool>>(Some(abort_callback));
 
     if let Err(e) = state.full(params, audio) {
         if cancel.load(Ordering::Relaxed) {
@@ -282,6 +284,8 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let mut params = FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
         let handle = flag.clone();
-        params.set_abort_callback_safe(Some(move || handle.load(Ordering::Relaxed)));
+        let abort_callback: Box<dyn FnMut() -> bool> =
+            Box::new(move || handle.load(Ordering::Relaxed));
+        params.set_abort_callback_safe::<_, Box<dyn FnMut() -> bool>>(Some(abort_callback));
     }
 }
