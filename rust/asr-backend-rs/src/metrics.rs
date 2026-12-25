@@ -35,10 +35,6 @@ impl Metrics {
             .fetch_add((audio_seconds.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
     }
 
-    pub fn render(&self, started: Instant, model: &str, version: &str, device: &str) -> String {
-        self.render_with_jobs(started, model, version, device, None)
-    }
-
     /// Render the exposition plus the async-job families for a host with the
     /// job subsystem (`None` keeps the body exactly as before jobs existed).
     pub fn render_with_jobs(
@@ -159,7 +155,13 @@ mod tests {
         let m = Metrics::default();
         m.record(2.5);
         m.record(1.5);
-        let body = m.render(Instant::now(), "ggml-large-v3-turbo-q5_0", "0.1.0", "metal");
+        let body = m.render_with_jobs(
+            Instant::now(),
+            "ggml-large-v3-turbo-q5_0",
+            "0.1.0",
+            "metal",
+            None,
+        );
         assert!(body.contains(
             "asr_backend_info{version=\"0.1.0\",model=\"ggml-large-v3-turbo-q5_0\",device=\"metal\"} 1"
         ));
@@ -184,10 +186,10 @@ mod tests {
     fn async_job_families_render_only_when_jobs_are_configured() {
         use crate::jobs::JobKindMetrics;
         let m = Metrics::default();
-        let base = m.render(Instant::now(), "model", "0.1.0", "metal");
+        let base = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None);
         assert_eq!(
             m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None),
-            m.render(Instant::now(), "model", "0.1.0", "metal")
+            base
         );
         let jobs = vec![(
             "transcription".to_owned(),
