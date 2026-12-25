@@ -308,14 +308,25 @@ mod tests {
         assert!(body.ends_with('\n'));
     }
 
+    /// `process_start_time_seconds` and `process_uptime_seconds` change between
+    /// two calls; every other line of the exposition must be identical.
+    fn time_stable(body: &str) -> Vec<&str> {
+        body.lines()
+            .filter(|line| {
+                !line.starts_with("process_start_time_seconds ")
+                    && !line.starts_with("process_uptime_seconds ")
+            })
+            .collect()
+    }
+
     #[test]
     fn async_job_families_render_only_when_jobs_are_configured() {
         use crate::jobs::JobKindMetrics;
         let m = Metrics::default();
         let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None);
         assert_eq!(
-            m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None),
-            base
+            time_stable(&m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None)),
+            time_stable(&base)
         );
         let jobs = vec![(
             "transcription".to_owned(),
@@ -346,8 +357,8 @@ mod tests {
         // Recording without rendering keeps the no-lock body byte-identical.
         m.record_gpu_lock_wait(Duration::from_millis(200));
         assert_eq!(
-            m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None),
-            base
+            time_stable(&m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None)),
+            time_stable(&base)
         );
         m.record_gpu_lock_timeout(Duration::from_millis(1000));
         m.record_gpu_lock_error();

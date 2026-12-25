@@ -730,7 +730,14 @@ mod tests {
     /// scoping test runs against. In CI it is required (a missing URL must
     /// not read as a green skip); a bare local run without a database skips
     /// and says so.
-    async fn test_jobs() -> Option<Jobs> {
+    /// Serialize the DB-backed tests. `Jobs::connect` runs `CREATE TABLE IF NOT
+    /// EXISTS async_job` / `ALTER TABLE` on first connect; two tests connecting
+    /// concurrently race inside Postgres's `pg_type` catalog (duplicate key on
+    /// `pg_type_typname_nsp_index`, measured on CI 2026-12-25).
+    static TEST_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn test_jobs() -> Option<(tokio::sync::MutexGuard<'static, ()>, Jobs)> {
+        let guard = TEST_DB_LOCK.lock().await;
         let url = match std::env::var("JOBS_TEST_DATABASE_URL") {
             Ok(url) if !url.trim().is_empty() => url,
             _ => {
@@ -742,20 +749,20 @@ mod tests {
                 return None;
             }
         };
-        Jobs::connect(
+        let jobs = Jobs::connect(
             &url,
             kinds_from(None),
             Duration::from_secs(3600),
             Duration::from_secs(480),
         )
         .await
-        .map(Some)
-        .unwrap_or_else(|err| panic!("connect the test database: {err}"))
+        .unwrap_or_else(|err| panic!("connect the test database: {err}"));
+        Some((guard, jobs))
     }
 
     #[tokio::test]
     async fn job_metrics_snapshot_the_queue_and_count_outcomes() {
-        let Some(jobs) = test_jobs().await else {
+        let Some((_db_lock, jobs)) = test_jobs().await else {
             return;
         };
         sqlx::query("DELETE FROM async_job WHERE tenant_id = 'metrics-test'")
@@ -799,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn jobs_are_scoped_to_their_tenant() {
-        let Some(jobs) = test_jobs().await else {
+        let Some((_db_lock, jobs)) = test_jobs().await else {
             return;
         };
         sqlx::query("DELETE FROM async_job WHERE tenant_id IN ('tenant-a', 'tenant-b')")
