@@ -35,7 +35,16 @@ impl Metrics {
             .fetch_add((audio_seconds.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
     }
 
-    pub fn render(&self, started: Instant, model: &str, version: &str, device: &str) -> String {
+    /// Render the exposition plus the async-job families for a host with the
+    /// job subsystem (`None` keeps the body exactly as before jobs existed).
+    pub fn render_with_jobs(
+        &self,
+        started: Instant,
+        model: &str,
+        version: &str,
+        device: &str,
+        jobs: Option<&[(String, crate::jobs::JobKindMetrics)]>,
+    ) -> String {
         let since_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -71,7 +80,69 @@ impl Metrics {
         out.push_str("# HELP asr_audio_seconds_total Audio seconds transcribed.\n");
         out.push_str("# TYPE asr_audio_seconds_total counter\n");
         out.push_str(&format!("asr_audio_seconds_total {audio_seconds:.3}\n"));
+
+        if let Some(jobs) = jobs {
+            out.push_str(
+                "# HELP asr_async_jobs Jobs currently queued or running, by kind and status.\n",
+            );
+            out.push_str("# TYPE asr_async_jobs gauge\n");
+            for (kind, m) in jobs {
+                let kind = label_value(kind);
+                out.push_str(&format!(
+                    "asr_async_jobs{{kind=\"{kind}\",status=\"queued\"}} {}\n",
+                    m.queued
+                ));
+                out.push_str(&format!(
+                    "asr_async_jobs{{kind=\"{kind}\",status=\"running\"}} {}\n",
+                    m.running
+                ));
+            }
+            out.push_str(
+                "# HELP asr_async_oldest_queued_seconds Age in seconds of the oldest queued job, by kind (0 when none).\n",
+            );
+            out.push_str("# TYPE asr_async_oldest_queued_seconds gauge\n");
+            for (kind, m) in jobs {
+                out.push_str(&format!(
+                    "asr_async_oldest_queued_seconds{{kind=\"{}\"}} {}\n",
+                    label_value(kind),
+                    trim_float(m.oldest_queued_seconds)
+                ));
+            }
+            out.push_str(
+                "# HELP asr_async_jobs_finished_total Jobs finished by this process, by kind and outcome.\n",
+            );
+            out.push_str("# TYPE asr_async_jobs_finished_total counter\n");
+            for (kind, m) in jobs {
+                let kind = label_value(kind);
+                for (outcome, value) in [
+                    ("succeeded", m.succeeded_total),
+                    ("failed", m.failed_total),
+                    ("cancelled", m.cancelled_total),
+                ] {
+                    out.push_str(&format!(
+                        "asr_async_jobs_finished_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} {value}\n"
+                    ));
+                }
+            }
+        }
         out
+    }
+}
+
+/// Escape a Prometheus label value (`\\`, `"`, newline).
+fn label_value(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Whole-second ages render as integers; anything else with three decimals.
+fn trim_float(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as u64)
+    } else {
+        format!("{value:.3}")
     }
 }
 
@@ -84,7 +155,13 @@ mod tests {
         let m = Metrics::default();
         m.record(2.5);
         m.record(1.5);
-        let body = m.render(Instant::now(), "ggml-large-v3-turbo-q5_0", "0.1.0", "metal");
+        let body = m.render_with_jobs(
+            Instant::now(),
+            "ggml-large-v3-turbo-q5_0",
+            "0.1.0",
+            "metal",
+            None,
+        );
         assert!(body.contains(
             "asr_backend_info{version=\"0.1.0\",model=\"ggml-large-v3-turbo-q5_0\",device=\"metal\"} 1"
         ));
@@ -103,5 +180,35 @@ mod tests {
             );
         }
         assert!(body.ends_with('\n'));
+    }
+
+    #[test]
+    fn async_job_families_render_only_when_jobs_are_configured() {
+        use crate::jobs::JobKindMetrics;
+        let m = Metrics::default();
+        let base = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None);
+        assert_eq!(
+            m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None),
+            base
+        );
+        let jobs = vec![(
+            "transcription".to_owned(),
+            JobKindMetrics {
+                queued: 1,
+                running: 2,
+                oldest_queued_seconds: 30.0,
+                succeeded_total: 5,
+                failed_total: 1,
+                cancelled_total: 2,
+            },
+        )];
+        let body = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", Some(&jobs));
+        assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"queued\"} 1\n"));
+        assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"running\"} 2\n"));
+        assert!(body.contains("asr_async_oldest_queued_seconds{kind=\"transcription\"} 30\n"));
+        assert!(body.contains(
+            "asr_async_jobs_finished_total{kind=\"transcription\",outcome=\"succeeded\"} 5\n"
+        ));
+        assert!(!base.contains("asr_async_"));
     }
 }
