@@ -182,14 +182,25 @@ mod tests {
         assert!(body.ends_with('\n'));
     }
 
+    /// `process_start_time_seconds` and `process_uptime_seconds` change between
+    /// two calls; every other line of the exposition must be identical.
+    fn time_stable(body: &str) -> Vec<&str> {
+        body.lines()
+            .filter(|line| {
+                !line.starts_with("process_start_time_seconds ")
+                    && !line.starts_with("process_uptime_seconds ")
+            })
+            .collect()
+    }
+
     #[test]
     fn async_job_families_render_only_when_jobs_are_configured() {
         use crate::jobs::JobKindMetrics;
         let m = Metrics::default();
         let base = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None);
         assert_eq!(
-            m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None),
-            base
+            time_stable(&m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None)),
+            time_stable(&base)
         );
         let jobs = vec![(
             "transcription".to_owned(),
