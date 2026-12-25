@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use crate::auth::LicenceGate;
+use crate::auth::{EntitlementPolicy, LicenceGate};
 use crate::config::Config;
 use crate::routes::AppState;
 use crate::whisper::Engine;
@@ -88,15 +88,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
+    let gate = {
+        let gate = LicenceGate::new(
+            config.license_introspect_url.clone(),
+            config.auth_enabled,
+            config.auth_delegating_subjects.clone(),
+        );
+        if config.entitlement_gate_enabled {
+            let active_url_base = config
+                .w2v_licenses_url
+                .clone()
+                .or_else(|| {
+                    config
+                        .license_introspect_url
+                        .strip_suffix("/license/introspect")
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned();
+            if active_url_base.is_empty() {
+                // Armed without a URL is fail-closed, never "gate off": every
+                // entitlement check answers 503 license_unavailable.
+                tracing::error!(
+                    "W2V_LICENSE_GATE_ENABLED is set but W2V_LICENSES_URL is missing: \
+                     every gated request will answer 503 license_unavailable"
+                );
+            } else {
+                tracing::info!(
+                    licenses_url = %active_url_base,
+                    app_keys = ?config.entitlement_app_keys,
+                    token_app_keys = ?config.entitlement_token_app_keys,
+                    "licence entitlement gate armed"
+                );
+            }
+            gate.with_entitlement(EntitlementPolicy {
+                app_keys: config.entitlement_app_keys.clone(),
+                token_app_keys: config.entitlement_token_app_keys.clone(),
+                active_url_base,
+            })
+        } else {
+            gate
+        }
+    };
+
     let state = Arc::new(AppState {
         metrics: crate::metrics::Metrics::default(),
         started: std::time::Instant::now(),
         engine,
-        gate: LicenceGate::new(
-            config.license_introspect_url.clone(),
-            config.auth_enabled,
-            config.auth_delegating_subjects.clone(),
-        ),
+        gate,
         config,
         jobs,
     });
