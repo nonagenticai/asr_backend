@@ -109,19 +109,6 @@ impl Metrics {
         }
     }
 
-    /// Render the exposition plus the async-job families for a host with the
-    /// job subsystem (`None` keeps the body exactly as before jobs existed).
-    pub fn render_with_jobs(
-        &self,
-        started: Instant,
-        model: &str,
-        version: &str,
-        device: &str,
-        jobs: Option<&[(String, crate::jobs::JobKindMetrics)]>,
-    ) -> String {
-        self.render_full(started, model, version, device, jobs, None)
-    }
-
     /// Render the full exposition. The async-job and GPU-lock families are
     /// rendered ONLY when configured, so a host without that subsystem keeps
     /// the body byte-identical to before the family existed.
@@ -293,11 +280,12 @@ mod tests {
         let m = Metrics::default();
         m.record(2.5);
         m.record(1.5);
-        let body = m.render_with_jobs(
+        let body = m.render_full(
             Instant::now(),
             "ggml-large-v3-turbo-q5_0",
             "0.1.0",
             "metal",
+            None,
             None,
         );
         assert!(body.contains(
@@ -324,9 +312,9 @@ mod tests {
     fn async_job_families_render_only_when_jobs_are_configured() {
         use crate::jobs::JobKindMetrics;
         let m = Metrics::default();
-        let base = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None);
+        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None);
         assert_eq!(
-            m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None),
+            m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None),
             base
         );
         let jobs = vec![(
@@ -340,7 +328,7 @@ mod tests {
                 cancelled_total: 2,
             },
         )];
-        let body = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", Some(&jobs));
+        let body = m.render_full(Instant::now(), "model", "0.1.0", "metal", Some(&jobs), None);
         assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"queued\"} 1\n"));
         assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"running\"} 2\n"));
         assert!(body.contains("asr_async_oldest_queued_seconds{kind=\"transcription\"} 30\n"));
@@ -358,7 +346,7 @@ mod tests {
         // Recording without rendering keeps the no-lock body byte-identical.
         m.record_gpu_lock_wait(Duration::from_millis(200));
         assert_eq!(
-            m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None),
+            m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None),
             base
         );
         m.record_gpu_lock_timeout(Duration::from_millis(1000));
