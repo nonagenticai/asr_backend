@@ -17,7 +17,31 @@
 //! Python route this replaces was equally open.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::gpu_lock::WAIT_BUCKETS;
+
+/// Point-in-time GPU-lock observability for `/metrics`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuLockSnapshot {
+    /// Cumulative bucket counts: `(upper_bound_seconds, count)` for each of
+    /// [`WAIT_BUCKETS`]. The `+Inf` bucket is [`Self::wait_seconds_count`].
+    pub wait_buckets: Vec<(f64, u64)>,
+    pub wait_seconds_sum: f64,
+    pub wait_seconds_count: u64,
+    pub timeouts_total: u64,
+    pub errors_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct GpuLockCounters {
+    buckets: [u64; WAIT_BUCKETS.len()],
+    wait_seconds_sum: f64,
+    wait_seconds_count: u64,
+    timeouts_total: u64,
+    errors_total: u64,
+}
 
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -26,6 +50,8 @@ pub struct Metrics {
     /// Audio seconds accepted for transcription, in milliseconds (integer
     /// atomics; the exposition divides).
     pub audio_millis: AtomicU64,
+    /// Shared mini2 GPU-lock wait histogram / timeout / error counters.
+    gpu_lock: Mutex<GpuLockCounters>,
 }
 
 impl Metrics {
@@ -35,15 +61,65 @@ impl Metrics {
             .fetch_add((audio_seconds.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
     }
 
-    /// Render the exposition plus the async-job families for a host with the
-    /// job subsystem (`None` keeps the body exactly as before jobs existed).
-    pub fn render_with_jobs(
+    fn lock_gpu_lock(&self) -> MutexGuard<'_, GpuLockCounters> {
+        self.gpu_lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record one completed GPU-lock acquisition wait.
+    pub fn record_gpu_lock_wait(&self, waited: Duration) {
+        let secs = waited.as_secs_f64();
+        let mut counters = self.lock_gpu_lock();
+        counters.wait_seconds_sum += secs;
+        counters.wait_seconds_count = counters.wait_seconds_count.saturating_add(1);
+        for (index, bound) in WAIT_BUCKETS.iter().enumerate() {
+            if secs <= *bound {
+                counters.buckets[index] = counters.buckets[index].saturating_add(1);
+            }
+        }
+    }
+
+    /// Record the bounded GPU-lock wait expiring (`GpuLockError::Busy`).
+    pub fn record_gpu_lock_timeout(&self, waited: Duration) {
+        {
+            let mut counters = self.lock_gpu_lock();
+            counters.timeouts_total = counters.timeouts_total.saturating_add(1);
+        }
+        self.record_gpu_lock_wait(waited);
+    }
+
+    /// Record a GPU-lock open/flock failure.
+    pub fn record_gpu_lock_error(&self) {
+        let mut counters = self.lock_gpu_lock();
+        counters.errors_total = counters.errors_total.saturating_add(1);
+    }
+
+    /// `/metrics` snapshot of the GPU-lock counters.
+    pub fn gpu_lock_snapshot(&self) -> GpuLockSnapshot {
+        let counters = self.lock_gpu_lock();
+        GpuLockSnapshot {
+            wait_buckets: WAIT_BUCKETS
+                .iter()
+                .copied()
+                .zip(counters.buckets.iter().copied())
+                .collect(),
+            wait_seconds_sum: counters.wait_seconds_sum,
+            wait_seconds_count: counters.wait_seconds_count,
+            timeouts_total: counters.timeouts_total,
+            errors_total: counters.errors_total,
+        }
+    }
+
+    /// Render the full exposition. The async-job and GPU-lock families are
+    /// rendered ONLY when configured, so a host without that subsystem keeps
+    /// the body byte-identical to before the family existed.
+    pub fn render_full(
         &self,
         started: Instant,
         model: &str,
         version: &str,
         device: &str,
         jobs: Option<&[(String, crate::jobs::JobKindMetrics)]>,
+        gpu_lock: Option<&GpuLockSnapshot>,
     ) -> String {
         let since_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -125,7 +201,56 @@ impl Metrics {
                 }
             }
         }
+
+        if let Some(lock) = gpu_lock {
+            out.push_str(
+                "# HELP asr_gpu_lock_wait_seconds Time spent waiting for the shared mini2 GPU lock, in seconds.\n",
+            );
+            out.push_str("# TYPE asr_gpu_lock_wait_seconds histogram\n");
+            for (bound, count) in &lock.wait_buckets {
+                out.push_str(&format!(
+                    "asr_gpu_lock_wait_seconds_bucket{{le=\"{}\"}} {count}\n",
+                    format_bound(*bound)
+                ));
+            }
+            out.push_str(&format!(
+                "asr_gpu_lock_wait_seconds_bucket{{le=\"+Inf\"}} {}\n",
+                lock.wait_seconds_count
+            ));
+            out.push_str(&format!(
+                "asr_gpu_lock_wait_seconds_sum {}\n",
+                trim_float(lock.wait_seconds_sum)
+            ));
+            out.push_str(&format!(
+                "asr_gpu_lock_wait_seconds_count {}\n",
+                lock.wait_seconds_count
+            ));
+            out.push_str(
+                "# HELP asr_gpu_lock_timeouts_total Requests that gave up waiting for the shared GPU lock.\n",
+            );
+            out.push_str("# TYPE asr_gpu_lock_timeouts_total counter\n");
+            out.push_str(&format!(
+                "asr_gpu_lock_timeouts_total {}\n",
+                lock.timeouts_total
+            ));
+            out.push_str("# HELP asr_gpu_lock_errors_total GPU lock open/flock failures.\n");
+            out.push_str("# TYPE asr_gpu_lock_errors_total counter\n");
+            out.push_str(&format!(
+                "asr_gpu_lock_errors_total {}\n",
+                lock.errors_total
+            ));
+        }
         out
+    }
+}
+
+/// Bucket upper bounds render like Prometheus examples: whole seconds as
+/// integers, fractional bounds with their exact decimal (`0.1`, `0.5`).
+fn format_bound(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as u64)
+    } else {
+        format!("{value}")
     }
 }
 
@@ -155,11 +280,12 @@ mod tests {
         let m = Metrics::default();
         m.record(2.5);
         m.record(1.5);
-        let body = m.render_with_jobs(
+        let body = m.render_full(
             Instant::now(),
             "ggml-large-v3-turbo-q5_0",
             "0.1.0",
             "metal",
+            None,
             None,
         );
         assert!(body.contains(
@@ -197,9 +323,9 @@ mod tests {
     fn async_job_families_render_only_when_jobs_are_configured() {
         use crate::jobs::JobKindMetrics;
         let m = Metrics::default();
-        let base = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None);
+        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None);
         assert_eq!(
-            time_stable(&m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", None)),
+            time_stable(&m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None)),
             time_stable(&base)
         );
         let jobs = vec![(
@@ -213,7 +339,7 @@ mod tests {
                 cancelled_total: 2,
             },
         )];
-        let body = m.render_with_jobs(Instant::now(), "model", "0.1.0", "metal", Some(&jobs));
+        let body = m.render_full(Instant::now(), "model", "0.1.0", "metal", Some(&jobs), None);
         assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"queued\"} 1\n"));
         assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"running\"} 2\n"));
         assert!(body.contains("asr_async_oldest_queued_seconds{kind=\"transcription\"} 30\n"));
@@ -221,5 +347,40 @@ mod tests {
             "asr_async_jobs_finished_total{kind=\"transcription\",outcome=\"succeeded\"} 5\n"
         ));
         assert!(!base.contains("asr_async_"));
+    }
+
+    #[test]
+    fn gpu_lock_families_render_only_when_configured() {
+        let m = Metrics::default();
+        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None);
+        assert!(!base.contains("asr_gpu_lock_"));
+        // Recording without rendering keeps the no-lock body byte-identical.
+        m.record_gpu_lock_wait(Duration::from_millis(200));
+        assert_eq!(
+            time_stable(&m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None)),
+            time_stable(&base)
+        );
+        m.record_gpu_lock_timeout(Duration::from_millis(1000));
+        m.record_gpu_lock_error();
+        let snapshot = m.gpu_lock_snapshot();
+        assert_eq!(snapshot.wait_seconds_count, 2);
+        assert_eq!(snapshot.timeouts_total, 1);
+        assert_eq!(snapshot.errors_total, 1);
+        let body = m.render_full(
+            Instant::now(),
+            "model",
+            "0.1.0",
+            "metal",
+            None,
+            Some(&snapshot),
+        );
+        assert!(body.contains("asr_gpu_lock_wait_seconds_bucket{le=\"0.1\"} 0\n"));
+        assert!(body.contains("asr_gpu_lock_wait_seconds_bucket{le=\"0.5\"} 1\n"));
+        assert!(body.contains("asr_gpu_lock_wait_seconds_bucket{le=\"1\"} 2\n"));
+        assert!(body.contains("asr_gpu_lock_wait_seconds_bucket{le=\"+Inf\"} 2\n"));
+        assert!(body.contains("asr_gpu_lock_wait_seconds_sum 1.200\n"));
+        assert!(body.contains("asr_gpu_lock_wait_seconds_count 2\n"));
+        assert!(body.contains("asr_gpu_lock_timeouts_total 1\n"));
+        assert!(body.contains("asr_gpu_lock_errors_total 1\n"));
     }
 }
