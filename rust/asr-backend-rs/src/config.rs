@@ -32,10 +32,23 @@ pub struct Config {
     /// to stamp `X-Effective-Tenant-Id`. Empty = nobody may delegate.
     pub auth_delegating_subjects: Vec<String>,
     /// `W2V_LICENSE_GATE_ENABLED` — the *entitlement* gate (app keys, the
-    /// `/licenses/active` lookup). Dormant on this host today: the env keys are
-    /// present but the flag is not set, so the service resolves identity and
-    /// stops there. Read so the log line can say which mode it is in.
+    /// `/licenses/active` lookup). When unset the service resolves identity
+    /// (licence → tenant, 401/503) and stops there, exactly as before. When
+    /// armed, an active licence whose app key is not accepted — or whose record
+    /// is not live — must additionally pass the entitlement verdict (402
+    /// `license_<state>` / 503 `license_unavailable`).
     pub entitlement_gate_enabled: bool,
+    /// `W2V_LICENSES_URL`: licences service base for the `/licenses/active`
+    /// lookup. When unset, derived from `LICENSE_INTROSPECT_URL` by stripping
+    /// its `/license/introspect` suffix; an armed gate with neither fails
+    /// closed (503 `license_unavailable`).
+    pub w2v_licenses_url: Option<String>,
+    /// `W2V_LICENSE_GATE_APP_KEYS` (default `w2v`): the app keys the gate
+    /// accepts via the `/licenses/active` lookup.
+    pub entitlement_app_keys: Vec<String>,
+    /// `W2V_LICENSE_GATE_TOKEN_APP_KEYS` (default empty): app keys whose own
+    /// active, live licence token entitles the caller on its own — no lookup.
+    pub entitlement_token_app_keys: Vec<String>,
     /// `ASR_REQUEST_TIMEOUT_SECS`: server-side ceiling for one transcription
     /// (sync request and async job). Previously there was none, so a timed-out
     /// caller left whisper.cpp running. Default 480 s: below the 540 s Envoy
@@ -59,6 +72,23 @@ pub struct Config {
 
 fn var(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Comma-separated list env var (the w2v_common shape), falling back to the
+/// default when empty, mirroring mlx-inference-server's licence gate.
+fn list_env(name: &str, default: &[&str]) -> Vec<String> {
+    let mut keys: Vec<String> = var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .collect();
+    keys.dedup();
+    if keys.is_empty() {
+        keys = default.iter().map(|key| (*key).to_owned()).collect();
+    }
+    keys
 }
 
 impl Config {
@@ -133,6 +163,15 @@ impl Config {
             entitlement_gate_enabled: var("W2V_LICENSE_GATE_ENABLED")
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+            entitlement_app_keys: list_env("W2V_LICENSE_GATE_APP_KEYS", &["w2v"]),
+            entitlement_token_app_keys: {
+                let app_keys = list_env("W2V_LICENSE_GATE_APP_KEYS", &["w2v"]);
+                list_env("W2V_LICENSE_GATE_TOKEN_APP_KEYS", &[])
+                    .into_iter()
+                    .filter(|key| app_keys.contains(key))
+                    .collect()
+            },
+            w2v_licenses_url: var("W2V_LICENSES_URL"),
             request_timeout_secs,
             gpu_lock_file: var("GPU_LOCK_FILE"),
             gpu_lock_wait_secs: var("GPU_LOCK_WAIT_SECS")

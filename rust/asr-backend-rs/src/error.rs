@@ -35,6 +35,21 @@ pub enum AppError {
     #[error("{0}")]
     InvalidToken(String),
 
+    /// 402 — the entitlement gate is armed and no accepted app licence is
+    /// active for the tenant (`W2V_LICENSE_GATE_ENABLED`). `code` is
+    /// `license_<state>` (e.g. `license_none`, `license_expired`).
+    #[error("This tenant has no active Studio license.")]
+    LicenceRefused { state: String, code: String },
+
+    /// 503 — the entitlement gate could not establish entitlement (licences
+    /// lookup unreachable, misconfigured base URL, indeterminate answer).
+    /// Fail closed and retryable — never a statement about the tenant.
+    #[error(
+        "Could not verify this tenant's Studio license. This is not a statement \
+         about your entitlement — retry shortly."
+    )]
+    LicenceUnavailable(String),
+
     // NOTE: there is deliberately no 413 variant. The upload cap is enforced by
     // axum's `DefaultBodyLimit` layer, which renders its own 413 before a
     // handler runs — the Python service also answered 413 itself rather than
@@ -67,8 +82,9 @@ impl AppError {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::AuthenticationRequired | Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
+            Self::LicenceRefused { .. } => StatusCode::PAYMENT_REQUIRED,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::ServiceUnavailable(_) | Self::JobsNotConfigured => {
+            Self::ServiceUnavailable(_) | Self::LicenceUnavailable(_) | Self::JobsNotConfigured => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::GatewayTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
@@ -82,8 +98,10 @@ impl AppError {
             Self::BadRequest(_) => "VALIDATION_ERROR",
             Self::AuthenticationRequired => "AUTHENTICATION_REQUIRED",
             Self::InvalidToken(_) => "INVALID_TOKEN",
+            Self::LicenceRefused { code, .. } => code,
             Self::TooManyRequests { .. } => "RATE_LIMITED",
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
+            Self::LicenceUnavailable(_) => "license_unavailable",
             Self::JobsNotConfigured => "jobs_not_configured",
             Self::GatewayTimeout(_) => "TIMEOUT",
             Self::Internal(_) => "INTERNAL_SERVER_ERROR",
@@ -93,7 +111,7 @@ impl AppError {
     fn retry_after(&self) -> Option<u64> {
         match self {
             Self::TooManyRequests { retry_after_s, .. } => Some(*retry_after_s),
-            Self::ServiceUnavailable(_) => Some(30),
+            Self::ServiceUnavailable(_) | Self::LicenceUnavailable(_) => Some(30),
             Self::JobsNotConfigured => None,
             _ => None,
         }
@@ -102,6 +120,11 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        if let Self::LicenceUnavailable(reason) = &self {
+            // The caller gets the generic retryable message; the operator log
+            // keeps why the gate could not decide.
+            tracing::warn!(reason = %reason, "entitlement gate could not establish entitlement");
+        }
         let status = self.status();
         let request_id = uuid::Uuid::now_v7().to_string();
         let body = json!({
