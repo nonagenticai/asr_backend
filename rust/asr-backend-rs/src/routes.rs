@@ -87,12 +87,18 @@ async fn health_ready(State(st): State<Arc<AppState>>) -> Json<HealthResponse> {
 /// `GET /metrics` — Prometheus scrape, unauthenticated (see `metrics.rs`).
 async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let job_snapshot = st.jobs.as_ref().map(|jobs| jobs.metrics().snapshot());
-    let body = st.metrics.render_with_jobs(
+    let lock_snapshot = st
+        .config
+        .gpu_lock_file
+        .as_ref()
+        .map(|_| st.metrics.gpu_lock_snapshot());
+    let body = st.metrics.render_full(
         st.started,
         &st.engine.model_name,
         &st.config.service_version,
         &st.config.device,
         job_snapshot.as_deref(),
+        lock_snapshot.as_ref(),
     );
     (
         [(
@@ -402,7 +408,7 @@ pub(crate) async fn transcribe_audio(
     let _gpu = if let Some(path) = st.config.gpu_lock_file.as_deref() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let wait = Duration::from_secs(st.config.gpu_lock_wait_secs).min(remaining);
-        match crate::gpu_lock::acquire(path, wait).await {
+        match crate::gpu_lock::acquire(path, wait, Some(&st.metrics)).await {
             Ok(guard) => Some(guard),
             Err(crate::gpu_lock::GpuLockError::Busy(wait)) => {
                 return Err(AppError::ServiceUnavailable(format!(
