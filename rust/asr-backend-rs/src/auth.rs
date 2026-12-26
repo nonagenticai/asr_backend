@@ -41,6 +41,20 @@ use crate::error::AppError;
 pub struct Identity {
     pub tenant_id: String,
     pub licence_id: Option<String>,
+    /// Whose credential this is (introspected `subject_actor_sub` / `subject_id`),
+    /// carried into metering attribution and the async-job row.
+    pub subject_id: Option<String>,
+}
+
+/// A tenant must be a real, non-nil UUID before any GPU work starts: a slug or
+/// sentinel passes every string cast and then billing silently skips the event
+/// (the Python service's `require_tenant` 401s at the door for the same reason).
+fn real_tenant(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    match uuid::Uuid::parse_str(trimmed) {
+        Ok(id) if !id.is_nil() => Some(id.to_string()),
+        _ => None,
+    }
 }
 
 /// One licence record, as `POST /license/introspect` and
@@ -212,6 +226,7 @@ impl LicenceGate {
             return Ok(Identity {
                 tenant_id: "unauthenticated".to_string(),
                 licence_id: None,
+                subject_id: None,
             });
         }
 
@@ -252,12 +267,12 @@ impl LicenceGate {
                 .await?;
         }
 
-        Ok(effective_identity(
+        effective_identity(
             headers,
             identity,
             subject.as_deref(),
             &self.delegating_subjects,
-        ))
+        )
     }
 
     /// The entitlement verdict for an authenticated licence token.
@@ -451,14 +466,20 @@ impl LicenceGate {
             )));
         }
 
+        let tenant_id = body
+            .tenant_id
+            .as_deref()
+            .and_then(real_tenant)
+            .ok_or_else(|| {
+                AppError::ServiceUnavailable("licence response had no valid tenant".into())
+            })?;
+        let subject = body.subject_actor_sub.clone().or(body.subject_id.clone());
         let identity = Identity {
-            tenant_id: body.tenant_id.clone().ok_or_else(|| {
-                AppError::ServiceUnavailable("licence response had no tenant".into())
-            })?,
+            tenant_id,
             licence_id: body.licence_id.clone(),
+            subject_id: subject.clone(),
         };
 
-        let subject = body.subject_actor_sub.clone().or(body.subject_id.clone());
         Ok((identity, subject, body))
     }
 }
@@ -604,12 +625,12 @@ fn effective_identity(
     mut identity: Identity,
     subject: Option<&str>,
     allow: &[String],
-) -> Identity {
+) -> Result<Identity, AppError> {
     let Some(subject) = subject else {
-        return identity;
+        return Ok(identity);
     };
     if !allow.iter().any(|s| s.eq_ignore_ascii_case(subject)) {
-        return identity;
+        return Ok(identity);
     }
     let Some(effective) = headers
         .get("x-effective-tenant-id")
@@ -617,10 +638,12 @@ fn effective_identity(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     else {
-        return identity;
+        return Ok(identity);
     };
-    identity.tenant_id = effective.to_string();
-    identity
+    identity.tenant_id = real_tenant(effective).ok_or_else(|| {
+        AppError::BadRequest("X-Effective-Tenant-Id must be a non-nil tenant UUID".into())
+    })?;
+    Ok(identity)
 }
 
 /// The licence token on a request: `Authorization: Bearer <token>` first — the
@@ -697,36 +720,82 @@ mod tests {
     #[test]
     fn a_listed_service_account_may_act_for_another_tenant() {
         let allow = vec!["8382f0b3-c082-4f97-8d47-120ce5a18e05".to_string()];
+        let sa_tenant = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+        let run_tenant = "0190c3a1-6a4e-7f0a-9c1d-2b3e4f5a6b7c";
         let base = Identity {
-            tenant_id: "sa-tenant".into(),
+            tenant_id: sa_tenant.into(),
             licence_id: Some("lic".into()),
+            subject_id: None,
         };
-        let h = headers(&[("x-effective-tenant-id", "run-tenant")]);
+        let h = headers(&[("x-effective-tenant-id", run_tenant)]);
         let id = effective_identity(
             &h,
             base,
             Some("8382f0b3-c082-4f97-8d47-120ce5a18e05"),
             &allow,
-        );
-        assert_eq!(id.tenant_id, "run-tenant");
+        )
+        .expect("valid delegated tenant");
+        assert_eq!(id.tenant_id, run_tenant);
         // The licence is untouched — only the attribution moved.
         assert_eq!(id.licence_id.as_deref(), Some("lic"));
+
+        // A malformed or nil delegated tenant is refused before any decode.
+        let bad = headers(&[("x-effective-tenant-id", "not-a-uuid")]);
+        let err = effective_identity(
+            &bad,
+            Identity {
+                tenant_id: sa_tenant.into(),
+                licence_id: None,
+                subject_id: None,
+            },
+            Some("8382f0b3-c082-4f97-8d47-120ce5a18e05"),
+            &allow,
+        )
+        .expect_err("malformed effective tenant");
+        assert_eq!(err.status().as_u16(), 400);
+        let nil = headers(&[(
+            "x-effective-tenant-id",
+            "00000000-0000-0000-0000-000000000000",
+        )]);
+        assert_eq!(
+            effective_identity(
+                &nil,
+                Identity {
+                    tenant_id: sa_tenant.into(),
+                    licence_id: None,
+                    subject_id: None,
+                },
+                Some("8382f0b3-c082-4f97-8d47-120ce5a18e05"),
+                &allow,
+            )
+            .expect_err("nil tenant")
+            .status()
+            .as_u16(),
+            400
+        );
     }
 
     #[test]
     fn an_unlisted_subject_cannot_stamp_a_tenant() {
         let allow = vec!["8382f0b3-c082-4f97-8d47-120ce5a18e05".to_string()];
+        let customer = "0190c3a1-6a4e-7f0a-9c1d-2b3e4f5a6b7c";
         let base = Identity {
-            tenant_id: "customer-tenant".into(),
+            tenant_id: customer.into(),
             licence_id: None,
+            subject_id: None,
         };
-        let h = headers(&[("x-effective-tenant-id", "someone-else")]);
-        let id = effective_identity(&h, base.clone(), Some("customer-subject"), &allow);
-        assert_eq!(id.tenant_id, "customer-tenant");
+        let h = headers(&[(
+            "x-effective-tenant-id",
+            "0190c3a1-6a4e-7f0a-9c1d-2b3e4f5a6b7d",
+        )]);
+        let id = effective_identity(&h, base.clone(), Some("customer-subject"), &allow)
+            .expect("unlisted subject keeps its own tenant");
+        assert_eq!(id.tenant_id, customer);
 
         // No allowlist at all is the default and delegates to nobody.
-        let id = effective_identity(&h, base, Some("8382f0b3-c082-4f97-8d47-120ce5a18e05"), &[]);
-        assert_eq!(id.tenant_id, "customer-tenant");
+        let id = effective_identity(&h, base, Some("8382f0b3-c082-4f97-8d47-120ce5a18e05"), &[])
+            .expect("empty allowlist keeps its own tenant");
+        assert_eq!(id.tenant_id, customer);
     }
 
     #[tokio::test]
@@ -842,7 +911,7 @@ mod tests {
         }
     }
 
-    const TENANT: &str = "tenant-a";
+    const TENANT: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
 
     #[tokio::test]
     async fn entitlement_off_admits_any_active_licence_app() {

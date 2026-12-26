@@ -17,14 +17,16 @@ thiserror = "2"
 # the deployed binary gets it, but it is NOT implied: a CI runner on Linux has
 # no Metal, and the tests under test/ exercise the HTTP surface, so the gate
 # builds with `--no-default-features` there.
-# Pinned to the head of upstream Codeberg PR #278 (tazz4843/whisper-rs fork
-# lyny/whisper-rs, branch fix/abort-callback-trampoline, rev a430c8de): release
-# 0.16.0's `set_abort_callback_safe` installs the trampoline monomorphised for
-# the concrete closure type `F` while storing a `*mut Box<dyn FnMut() -> bool>`,
+# Pinned to the org mirror of upstream Codeberg PR #278 (branch
+# fix/abort-callback-trampoline, rev a430c8de): release 0.16.0's
+# `set_abort_callback_safe` installs the trampoline monomorphised for the
+# concrete closure type `F` while storing a `*mut Box<dyn FnMut() -> bool>`,
 # so every decode died with "failed to encode" (-6). PR #278 is the one-line
 # fix (`trampoline::<Box<dyn FnMut() -> bool>>`), unmerged as of 2026-12-25.
-# Tracked in asr_backend#20: move back to a crates.io release once it ships.
-whisper-rs = { git = "https://codeberg.org/lynyx/whisper-rs", rev = "a430c8deaa3f4858e45b88e3adbd4e74c16176d1" }
+# Mirrored at github.com/nonagenticai/whisper-rs (same commit) so builds do not
+# depend on a personal Codeberg fork. Tracked in asr_backend#20: move back to a
+# crates.io release once it ships.
+whisper-rs = { git = "https://github.com/nonagenticai/whisper-rs", rev = "a430c8deaa3f4858e45b88e3adbd4e74c16176d1" }
 # Audio decode. mp3/aac are feature-gated in symphonia 0.6: the Python service
 # accepted whatever the caller uploaded, so both must be on. `pcm` is NOT implied
 # by `wav` (0.6 splits container from codec) and without it the most common

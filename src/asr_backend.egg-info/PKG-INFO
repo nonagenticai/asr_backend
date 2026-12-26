@@ -1,0 +1,22 @@
+Metadata-Version: 2.4
+Name: asr-backend
+Version: 0.1.0
+Summary: ASR (speech-to-text) inference backend for Apple Silicon — mlx-whisper
+License-Expression: Apache-2.0
+Requires-Python: >=3.14
+License-File: LICENSE
+License-File: NOTICE
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.32.0
+Requires-Dist: pydantic>=2.9.0
+Requires-Dist: python-multipart>=0.0.20
+Requires-Dist: python-dotenv>=1.0.0
+Requires-Dist: psutil>=6.0.0
+Requires-Dist: prometheus-fastapi-instrumentator>=8.1.0
+Requires-Dist: httpx>=0.28.1
+Requires-Dist: cachetools>=5.5.0
+Requires-Dist: redis>=8.0.0
+Requires-Dist: w2v-common>=0.112.0
+Requires-Dist: mlx-whisper>=0.4.0; sys_platform == "darwin"
+Requires-Dist: numpy>=1.24.0
+Dynamic: license-file

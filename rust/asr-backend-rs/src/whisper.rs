@@ -6,9 +6,10 @@
 //! worker for each request. `full()` is CPU/Metal-bound and MUST NOT run on a
 //! tokio worker thread.
 //!
-//! Concurrency is bounded by a semaphore rather than by the runtime: Metal will
-//! happily accept several concurrent decodes and then thrash, which on a 16 GiB
-//! mini is an OOM, not a slowdown.
+//! Concurrency is bounded by the GPU admission lane (`admission.rs`) rather
+//! than by the runtime: Metal will happily accept several concurrent decodes
+//! and then thrash, which on a 16 GiB mini is an OOM, not a slowdown. The
+//! engine's semaphore is a safety bound sized to the lane's `max_active`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -78,35 +79,25 @@ impl Engine {
     }
 
     /// Runs blocking Whisper inference on a blocking thread.
-    pub async fn transcribe(
+    ///
+    /// `held` carries the admission slot and the shared GPU-lock guard into the
+    /// blocking task: they are released only after `run_blocking` returns, so a
+    /// timeout or client disconnect on the awaiting future cannot hand another
+    /// request the GPU while this decode is still winding down. Admission
+    /// queueing happens before this call (`admission.rs`), so the engine's own
+    /// semaphore is only a safety bound and is never a rejection path.
+    pub async fn transcribe<G: Send + 'static>(
         &self,
         audio: Vec<f32>,
         opts: TranscribeOptions,
         cancel: Arc<AtomicBool>,
+        held: G,
     ) -> Result<Transcript, AppError> {
-        // `acquire()` is held for the whole decode, so the permit count IS the
-        // concurrency limit. try_acquire first: a caller that would queue
-        // forever is better told 429 + Retry-After, matching the Python
-        // admission lane's contract. The permit must be *owned* (hence the
-        // `Arc`) because it moves into the blocking task below.
         let gate = Arc::clone(&self.gate);
-        let permit = match gate.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                let waited =
-                    tokio::time::timeout(std::time::Duration::from_secs(30), gate.acquire_owned())
-                        .await;
-                match waited {
-                    Ok(Ok(p)) => p,
-                    _ => {
-                        return Err(AppError::TooManyRequests {
-                            detail: "ASR backend is at capacity".into(),
-                            retry_after_s: 5,
-                        });
-                    }
-                }
-            }
-        };
+        let permit = gate
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::Internal("whisper engine gate closed".into()))?;
 
         let ctx = Arc::clone(&self.ctx);
         let n_threads = self.n_threads;
@@ -114,6 +105,7 @@ impl Engine {
 
         let joined = tokio::task::spawn_blocking(move || {
             let out = run_blocking(&ctx, &audio, &opts, n_threads, cancel);
+            drop(held);
             drop(permit);
             out
         })

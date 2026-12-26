@@ -50,13 +50,21 @@ pub enum AppError {
     )]
     LicenceUnavailable(String),
 
-    // NOTE: there is deliberately no 413 variant. The upload cap is enforced by
-    // axum's `DefaultBodyLimit` layer, which renders its own 413 before a
-    // handler runs — the Python service also answered 413 itself rather than
-    // raising. A variant here would be dead code that reads as reachable.
-    /// 429 — admission lane full. Carries Retry-After so callers back off.
-    #[error("{detail}")]
-    TooManyRequests { detail: String, retry_after_s: u64 },
+    /// 413 — the decoded audio payload is larger than `ASR_MAX_AUDIO_BYTES`
+    /// (the multipart routes and `/v1/jobs` both answer this envelope; the
+    /// router's body-size layer is only the coarse outer bound).
+    #[error("{0}")]
+    PayloadTooLarge(String),
+
+    /// 404 — no such job, expired, or owned by another tenant.
+    #[error("{0}")]
+    NotFound(String),
+
+    /// 503 — the GPU admission lane refused the request (`gpu_busy`), either
+    /// because the queue is full or the wait past `max_wait_s` expired. The
+    /// response body and `Retry-After` mirror `w2v_common.admission.handlers`.
+    #[error("gpu lane {lane:?} busy; retry after {retry_after_s}s")]
+    GpuBusy { lane: String, retry_after_s: u64 },
 
     /// 503 — model not loaded, shutting down, or licence service unreachable.
     #[error("{0}")]
@@ -83,7 +91,9 @@ impl AppError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::AuthenticationRequired | Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
             Self::LicenceRefused { .. } => StatusCode::PAYMENT_REQUIRED,
-            Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::GpuBusy { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::ServiceUnavailable(_) | Self::LicenceUnavailable(_) | Self::JobsNotConfigured => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -99,7 +109,9 @@ impl AppError {
             Self::AuthenticationRequired => "AUTHENTICATION_REQUIRED",
             Self::InvalidToken(_) => "INVALID_TOKEN",
             Self::LicenceRefused { code, .. } => code,
-            Self::TooManyRequests { .. } => "RATE_LIMITED",
+            Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
+            Self::NotFound(_) => "NOT_FOUND",
+            Self::GpuBusy { .. } => "gpu_busy",
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
             Self::LicenceUnavailable(_) => "license_unavailable",
             Self::JobsNotConfigured => "jobs_not_configured",
@@ -110,9 +122,9 @@ impl AppError {
 
     fn retry_after(&self) -> Option<u64> {
         match self {
-            Self::TooManyRequests { retry_after_s, .. } => Some(*retry_after_s),
+            Self::GpuBusy { retry_after_s, .. } => Some(*retry_after_s),
             Self::ServiceUnavailable(_) | Self::LicenceUnavailable(_) => Some(30),
-            Self::JobsNotConfigured => None,
+            Self::JobsNotConfigured | Self::NotFound(_) | Self::PayloadTooLarge(_) => None,
             _ => None,
         }
     }
@@ -120,6 +132,25 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        // The admission contract's body is NOT the error envelope: the Python
+        // reference answers `{"error":"gpu_busy","lane":..,"retry_after":N}` and
+        // callers key on that shape.
+        if let Self::GpuBusy {
+            lane,
+            retry_after_s,
+        } = &self
+        {
+            let body = json!({
+                "error": "gpu_busy",
+                "lane": lane,
+                "retry_after": retry_after_s,
+            });
+            let mut resp = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+            if let Ok(v) = HeaderValue::from_str(&retry_after_s.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return resp;
+        }
         if let Self::LicenceUnavailable(reason) = &self {
             // The caller gets the generic retryable message; the operator log
             // keeps why the gate could not decide.
@@ -226,5 +257,23 @@ mod tests {
         assert_eq!(AppError::JobsNotConfigured.status().as_u16(), 503);
         assert_eq!(AppError::JobsNotConfigured.code(), "jobs_not_configured");
         assert_eq!(AppError::JobsNotConfigured.retry_after(), None);
+    }
+
+    #[test]
+    fn gpu_busy_is_503_with_its_retry_after_and_404_is_not_found() {
+        let busy = AppError::GpuBusy {
+            lane: "transcribe".into(),
+            retry_after_s: 7,
+        };
+        assert_eq!(busy.status().as_u16(), 503);
+        assert_eq!(busy.code(), "gpu_busy");
+        assert_eq!(busy.retry_after(), Some(7));
+        let not_found = AppError::NotFound("no such job".into());
+        assert_eq!(not_found.status().as_u16(), 404);
+        assert_eq!(not_found.code(), "NOT_FOUND");
+        assert_eq!(not_found.retry_after(), None);
+        let too_large = AppError::PayloadTooLarge("too big".into());
+        assert_eq!(too_large.status().as_u16(), 413);
+        assert_eq!(too_large.code(), "PAYLOAD_TOO_LARGE");
     }
 }

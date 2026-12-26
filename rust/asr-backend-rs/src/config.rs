@@ -9,6 +9,8 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::admission::{LaneConfig, TRANSCRIBE_LANE};
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: String,
@@ -68,6 +70,10 @@ pub struct Config {
     pub jobs_retention_secs: u64,
     /// `JOBS_TIMEOUT_ASR_SECS` (default `ASR_REQUEST_TIMEOUT_SECS`).
     pub jobs_timeout_secs: u64,
+    /// GPU admission lane `transcribe` — `GPU_LANE_TRANSCRIBE_*` overrides of
+    /// the w2v_common defaults (1 active / 8 waiting / 60 s). Malformed values
+    /// fail boot.
+    pub transcribe_lane: LaneConfig,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -136,6 +142,9 @@ impl Config {
             .filter(|v| *v > 0)
             .unwrap_or(3600);
 
+        let transcribe_lane =
+            LaneConfig::from_env(TRANSCRIBE_LANE, LaneConfig::transcribe_default())?;
+
         Ok(Self {
             bind_addr,
             model_path: PathBuf::from(model_path),
@@ -183,6 +192,7 @@ impl Config {
                 .unwrap_or_else(|| crate::jobs::kinds_from(None)),
             jobs_retention_secs,
             jobs_timeout_secs,
+            transcribe_lane,
         })
     }
 }
