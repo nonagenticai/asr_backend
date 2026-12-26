@@ -128,7 +128,7 @@ impl LaneConfig {
         for (name, value) in [("MAX_WAIT_S", self.max_wait_s), ("SEED_S", self.seed_s)] {
             if !(value.is_finite() && value > 0.0 && value <= MAX_SECONDS_LIMIT) {
                 return Err(format!(
-                    "{prefix}{name} must be finite and in (0, {MAX_SECONDS_LIMIT:g}], got {value}"
+                    "{prefix}{name} must be finite and in (0, {MAX_SECONDS_LIMIT}], got {value}"
                 ));
             }
         }
@@ -251,10 +251,6 @@ impl AdmissionGate {
 
     pub fn lane(&self) -> &'static str {
         self.lane
-    }
-
-    pub fn config(&self) -> LaneConfig {
-        self.config
     }
 
     fn lock(&self) -> MutexGuard<'_, LaneState> {
@@ -460,6 +456,15 @@ impl AdmissionPermit {
     }
 }
 
+impl std::fmt::Debug for AdmissionPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmissionPermit")
+            .field("lane", &self.gate.lane)
+            .field("record", &self.record)
+            .finish()
+    }
+}
+
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
         let now = Instant::now();
@@ -549,9 +554,9 @@ mod tests {
         assert_eq!((snap.active, snap.waiting), (1, 0));
 
         let g1 = Arc::clone(&gate);
-        let w1 = tokio::spawn(async move { g1.acquire().await.map(|p| p) });
+        let w1 = tokio::spawn(async move { g1.acquire().await });
         let g2 = Arc::clone(&gate);
-        let w2 = tokio::spawn(async move { g2.acquire().await.map(|p| p) });
+        let w2 = tokio::spawn(async move { g2.acquire().await });
         // Let both reach the queue.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let snap = gate.snapshot();

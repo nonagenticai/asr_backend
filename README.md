@@ -2,7 +2,7 @@
 
 Speech-to-text inference service for Apple Silicon (`asr-backend-rs`, Rust).
 Whisper runs through whisper.cpp on Metal; the service is a launchd unit on
-mini2 (`:9201`, reached in-cluster as `asr.internal`).
+mini2 (`:9201`, reached in-cluster as `asr.test`).
 
 | | |
 |---|---|
