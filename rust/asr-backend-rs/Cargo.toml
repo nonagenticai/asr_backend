@@ -39,7 +39,7 @@ symphonia = { version = "0.6", default-features = false, features = ["wav", "fla
 rubato = "1"
 # rubato 1.x consumes/produces `audioadapter` buffers rather than slices. This is
 # the companion crate that provides them (already in rubato's own tree).
-audioadapter-buffers = "2"
+audioadapter-buffers = "5"
 # Fire-and-forget metering to the Redis cost stream (METERING_REDIS_URL unset
 # means no-op, matching the Python emitters).
 redis = { version = "1.8", features = ["tokio-comp"] }
