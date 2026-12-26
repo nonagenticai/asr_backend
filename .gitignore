@@ -9,6 +9,16 @@ logs/
 # Rust build output. cargo-guard keeps ONE shared target directory per repo at
 # <repo-root>/target/claude, so ignoring `target/` at any depth covers that and
 # a plain local compile inside rust/ as well.
+# Legacy Python build/runtime leftovers (the Python service was retired
+# 2026-12-26; stale copies on the mini2 host must never dirty the checkout and
+# freeze host-config-sync's repo deploy).
+__pycache__/
+*.py[cod]
+.venv/
+.uv-cache/
+.ruff_cache/
+*.egg-info/
+
 target/
 
 # The prebuilt arm64 binary deployed into the host checkout (and any rollback
