@@ -66,6 +66,17 @@ ALTER TABLE async_job ADD COLUMN IF NOT EXISTS subject_id text;
 
 /// The right half of `pg_try_advisory_lock` for the single async-job worker.
 const WORKER_LOCK_KEY: i64 = 0x6173_725f_776f_726b; // "asr_work"
+/// Serialises the queue-cap check + insert (one transaction at a time), so two
+/// concurrent submitters cannot both observe a free slot and overshoot a cap.
+const ENQUEUE_LOCK_KEY: i64 = 0x6173_725f_656e71; // "asr_enq"
+
+/// Outcome of an enqueue attempt: the new job id, or which cap refused it
+/// (`"tenant"` / `"global"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueResult {
+    Enqueued(String),
+    QueueFull(&'static str),
+}
 const MAX_ERROR_CHARS: usize = 2_000;
 const CLEANUP_EVERY: Duration = Duration::from_secs(30);
 /// Grace the outer job timer allows over the inner `ASR_REQUEST_TIMEOUT_SECS`
@@ -173,6 +184,11 @@ pub struct Jobs {
     kinds: Vec<String>,
     retention: Duration,
     timeout: Duration,
+    /// `JOBS_MAX_QUEUED_PER_TENANT`: queued + running jobs one tenant may hold
+    /// (0 disables the cap).
+    max_queued_per_tenant: i64,
+    /// `JOBS_MAX_QUEUED_GLOBAL`: queued jobs across tenants (0 disables).
+    max_queued_global: i64,
     /// Cancel flags of the jobs this process is running right now.
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
     metrics: Arc<JobMetrics>,
@@ -248,6 +264,8 @@ impl Jobs {
         kinds: Vec<String>,
         retention: Duration,
         timeout: Duration,
+        max_queued_per_tenant: i64,
+        max_queued_global: i64,
     ) -> Result<Self, String> {
         let pool = PgPoolOptions::new()
             .max_connections(6)
@@ -263,6 +281,8 @@ impl Jobs {
             kinds,
             retention,
             timeout,
+            max_queued_per_tenant,
+            max_queued_global,
             active: Mutex::new(HashMap::new()),
             metrics: Arc::new(JobMetrics::default()),
         })
@@ -312,6 +332,12 @@ impl Jobs {
         Ok(res.rows_affected())
     }
 
+    /// Insert one queued job unless a queue cap refuses it. The cap check and
+    /// the insert run in one transaction under `ENQUEUE_LOCK_KEY`, so the
+    /// caps hold under concurrent submitters.
+    ///
+    /// - per tenant: rows in `queued` or `running` for `tenant_id`;
+    /// - global: rows in `queued` across every tenant.
     pub async fn enqueue(
         &self,
         kind: &str,
@@ -319,7 +345,35 @@ impl Jobs {
         tenant_id: &str,
         licence_id: Option<&str>,
         subject_id: Option<&str>,
-    ) -> Result<String, sqlx::Error> {
+    ) -> Result<EnqueueResult, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(ENQUEUE_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+        if self.max_queued_global > 0 {
+            let queued: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM async_job WHERE status = 'queued'")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if queued >= self.max_queued_global {
+                tx.rollback().await?;
+                return Ok(EnqueueResult::QueueFull("global"));
+            }
+        }
+        if self.max_queued_per_tenant > 0 {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM async_job
+                  WHERE tenant_id = $1 AND status IN ('queued', 'running')",
+            )
+            .bind(tenant_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if active >= self.max_queued_per_tenant {
+                tx.rollback().await?;
+                return Ok(EnqueueResult::QueueFull("tenant"));
+            }
+        }
         let row = sqlx::query(
             "INSERT INTO async_job
                 (kind, input, status, tenant_id, licence_id, subject_id, created_at)
@@ -332,9 +386,10 @@ impl Jobs {
         .bind(licence_id)
         .bind(subject_id)
         .bind(now_secs())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        row.try_get::<String, _>("id")
+        tx.commit().await?;
+        Ok(EnqueueResult::Enqueued(row.try_get::<String, _>("id")?))
     }
 
     /// Read one job as `tenant_id` sees it: a row created by another tenant is
@@ -655,7 +710,7 @@ async fn execute(
         .and_then(|e| e.to_str())
         .map(str::to_string);
     let opts = TranscribeOptions {
-        language: input.language,
+        language: app.config.resolve_language(input.language),
         word_timestamps: input.word_timestamps.unwrap_or(true),
         prompt: input.prompt,
     };
@@ -770,6 +825,46 @@ pub fn start(app: Arc<AppState>) {
     });
 }
 
+/// Validate a transcription job's `input` at enqueue time so a malformed or
+/// oversized payload is refused before it is stored in Postgres (the worker
+/// re-validates when it executes a row). Same error shapes as `execute`.
+pub(crate) fn validate_transcription_input(
+    input: &Value,
+    max_audio_bytes: usize,
+) -> Result<(), AppError> {
+    let encoded = input
+        .get("audio_base64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            AppError::BadRequest("audio_base64 is required and must be a string".into())
+        })?
+        .trim();
+    if encoded.is_empty() {
+        return Err(AppError::BadRequest("Empty audio payload".into()));
+    }
+    // Reject an oversize payload BEFORE allocating the decoded bytes: base64
+    // expands 3 bytes into 4 characters, so len/4*3 is an upper bound.
+    let upper_bound = encoded.len() / 4 * 3;
+    if upper_bound > max_audio_bytes.saturating_add(3) {
+        return Err(AppError::PayloadTooLarge(format!(
+            "audio payload exceeds ASR_MAX_AUDIO_BYTES ({max_audio_bytes} bytes)"
+        )));
+    }
+    let decoded_len = STANDARD
+        .decode(encoded)
+        .map_err(|e| AppError::BadRequest(format!("audio_base64 is not valid base64: {e}")))?
+        .len();
+    if decoded_len == 0 {
+        return Err(AppError::BadRequest("Empty audio payload".into()));
+    }
+    if decoded_len > max_audio_bytes {
+        return Err(AppError::PayloadTooLarge(format!(
+            "audio payload exceeds ASR_MAX_AUDIO_BYTES ({max_audio_bytes} bytes)"
+        )));
+    }
+    Ok(())
+}
+
 /// `POST /v1/jobs` — authenticated with the same identity gate as
 /// transcription; the tenant is stored with the job for attribution and
 /// scopes every later read or cancel.
@@ -819,6 +914,9 @@ pub async fn create(
         .get("input")
         .cloned()
         .ok_or_else(|| AppError::BadRequest("input is required".into()))?;
+    if kind == KIND_TRANSCRIPTION {
+        validate_transcription_input(&input, st.config.max_audio_bytes)?;
+    }
     let input_json = serde_json::to_string(&input).unwrap_or_else(|_| "null".to_owned());
     match jobs
         .enqueue(
@@ -830,11 +928,19 @@ pub async fn create(
         )
         .await
     {
-        Ok(id) => Ok((
+        Ok(EnqueueResult::Enqueued(id)) => Ok((
             StatusCode::ACCEPTED,
             axum::Json(json!({ "id": id, "kind": kind, "status": "queued" })),
         )
             .into_response()),
+        Ok(EnqueueResult::QueueFull(scope)) => {
+            tracing::warn!(
+                tenant_id = %identity.tenant_id,
+                scope = %scope,
+                "async job queue full; refusing submission"
+            );
+            Err(AppError::JobsQueueFull { scope })
+        }
         Err(err) => {
             tracing::error!(error = %err, "enqueueing async job failed");
             Err(AppError::Internal("the job could not be queued".into()))
@@ -907,14 +1013,17 @@ mod tests {
     /// `pg_type_typname_nsp_index`, measured on CI 2026-12-25).
     static TEST_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    async fn test_jobs() -> Option<(tokio::sync::MutexGuard<'static, ()>, Jobs)> {
+    async fn test_jobs_with(
+        max_queued_per_tenant: i64,
+        max_queued_global: i64,
+    ) -> Option<(tokio::sync::MutexGuard<'static, ()>, Jobs)> {
         let guard = TEST_DB_LOCK.lock().await;
         let url = match std::env::var("JOBS_TEST_DATABASE_URL") {
             Ok(url) if !url.trim().is_empty() => url,
             _ => {
                 assert!(
                     std::env::var_os("CI").is_none(),
-                    "JOBS_TEST_DATABASE_URL must be set in CI (the tenant-scoping test needs Postgres)"
+                    "JOBS_TEST_DATABASE_URL must be set in CI (the jobs tests need Postgres)"
                 );
                 eprintln!("skipping DB-backed jobs test: JOBS_TEST_DATABASE_URL is unset");
                 return None;
@@ -925,10 +1034,140 @@ mod tests {
             kinds_from(None),
             Duration::from_secs(3600),
             Duration::from_secs(480),
+            max_queued_per_tenant,
+            max_queued_global,
         )
         .await
         .unwrap_or_else(|err| panic!("connect the test database: {err}"));
         Some((guard, jobs))
+    }
+
+    async fn test_jobs() -> Option<(tokio::sync::MutexGuard<'static, ()>, Jobs)> {
+        test_jobs_with(16, 64).await
+    }
+
+    async fn enqueue_id(jobs: &Jobs, tenant: &str) -> String {
+        match jobs
+            .enqueue(
+                KIND_TRANSCRIPTION,
+                r#"{"audio_base64":"AA=="}"#,
+                tenant,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue")
+        {
+            EnqueueResult::Enqueued(id) => id,
+            EnqueueResult::QueueFull(scope) => panic!("unexpected queue full ({scope})"),
+        }
+    }
+
+    #[test]
+    fn enqueue_validation_refuses_missing_empty_malformed_and_oversized_audio() {
+        let max = 16;
+        let ok = json!({"audio_base64": STANDARD.encode([0u8; 16])});
+        assert!(validate_transcription_input(&ok, max).is_ok());
+
+        for (input, expected_status) in [
+            (json!({}), 400u16),
+            (json!({"audio_base64": 5}), 400),
+            (json!({"audio_base64": ""}), 400),
+            (json!({"audio_base64": "not base64!!"}), 400),
+            (json!({"audio_base64": STANDARD.encode([0u8; 17])}), 413),
+        ] {
+            let err = validate_transcription_input(&input, max)
+                .expect_err(&format!("{input} must be refused at enqueue"));
+            assert_eq!(err.status().as_u16(), expected_status, "input {input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_per_tenant_cap_refuses_the_next_job_and_another_tenant_still_enqueues() {
+        let Some((_db_lock, jobs)) = test_jobs_with(2, 1000).await else {
+            return;
+        };
+        let (a, b) = ("cap-tenant-a", "cap-tenant-b");
+        sqlx::query("DELETE FROM async_job WHERE tenant_id IN ($1, $2)")
+            .bind(a)
+            .bind(b)
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
+        let first = enqueue_id(&jobs, a).await;
+        let _second = enqueue_id(&jobs, a).await;
+        assert_eq!(
+            jobs.enqueue(
+                KIND_TRANSCRIPTION,
+                r#"{"audio_base64":"AA=="}"#,
+                a,
+                None,
+                None
+            )
+            .await
+            .expect("enqueue"),
+            EnqueueResult::QueueFull("tenant"),
+            "the third active job for tenant A is refused"
+        );
+        let _other = enqueue_id(&jobs, b).await; // another tenant's bucket is separate
+        let cancelled = jobs.cancel(&first, a).await.expect("cancel").expect("row");
+        assert_eq!(cancelled.status, "cancelled");
+        let _third = enqueue_id(&jobs, a).await; // the cancel freed the slot
+        sqlx::query("DELETE FROM async_job WHERE tenant_id IN ($1, $2)")
+            .bind(a)
+            .bind(b)
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
+    }
+
+    #[tokio::test]
+    async fn the_global_cap_counts_queued_jobs_across_tenants() {
+        let Some((_db_lock, mut jobs)) = test_jobs_with(1000, 0).await else {
+            return;
+        };
+        let (a, b) = ("cap-global-a", "cap-global-b");
+        sqlx::query("DELETE FROM async_job WHERE tenant_id IN ($1, $2)")
+            .bind(a)
+            .bind(b)
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
+        let existing: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM async_job WHERE status = 'queued'")
+                .fetch_one(&jobs.pool)
+                .await
+                .expect("count queued rows");
+        jobs.max_queued_global = existing + 1;
+        let first = enqueue_id(&jobs, a).await;
+        assert_eq!(
+            jobs.enqueue(
+                KIND_TRANSCRIPTION,
+                r#"{"audio_base64":"AA=="}"#,
+                b,
+                None,
+                None
+            )
+            .await
+            .expect("enqueue"),
+            EnqueueResult::QueueFull("global"),
+            "the global queued bucket is full across tenants"
+        );
+        // A claimed (running) job leaves the queued bucket, so the next queued
+        // submission is accepted again.
+        sqlx::query("UPDATE async_job SET status = 'running', started_at = $1 WHERE id = $2")
+            .bind(now_secs())
+            .bind(&first)
+            .execute(&jobs.pool)
+            .await
+            .expect("mark the first job running");
+        let _second = enqueue_id(&jobs, b).await;
+        sqlx::query("DELETE FROM async_job WHERE tenant_id IN ($1, $2)")
+            .bind(a)
+            .bind(b)
+            .execute(&jobs.pool)
+            .await
+            .expect("clean the test rows");
     }
 
     #[tokio::test]
@@ -940,10 +1179,14 @@ mod tests {
             .execute(&jobs.pool)
             .await
             .expect("clean the test rows");
-        let id = jobs
+        let id = match jobs
             .enqueue(KIND_TRANSCRIPTION, "{}", "metrics-test", None, None)
             .await
-            .expect("enqueue a queued row");
+            .expect("enqueue a queued row")
+        {
+            EnqueueResult::Enqueued(id) => id,
+            EnqueueResult::QueueFull(scope) => panic!("unexpected queue full ({scope})"),
+        };
         jobs.metrics
             .refresh(&jobs.pool, &jobs.kinds)
             .await
@@ -984,7 +1227,7 @@ mod tests {
             .execute(&jobs.pool)
             .await
             .expect("clean the test rows");
-        let id = jobs
+        let id = match jobs
             .enqueue(
                 KIND_TRANSCRIPTION,
                 r#"{"audio_base64":"AA=="}"#,
@@ -993,7 +1236,11 @@ mod tests {
                 Some("sub-a"),
             )
             .await
-            .expect("enqueue");
+            .expect("enqueue")
+        {
+            EnqueueResult::Enqueued(id) => id,
+            EnqueueResult::QueueFull(scope) => panic!("unexpected queue full ({scope})"),
+        };
 
         assert!(
             jobs.get(&id, "tenant-a").await.expect("get").is_some(),

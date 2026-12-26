@@ -12,6 +12,7 @@
 //! logs that header today can quote it to support tomorrow; a `{"detail": ...}`
 //! body (what this module used to emit) silently loses that.
 
+use std::future::Future;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderValue, StatusCode, header};
@@ -20,6 +21,25 @@ use serde_json::json;
 
 /// Request id on the response header, mirroring the Python middleware.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Response header carrying the wall time of the request in milliseconds.
+pub const PROCESSING_TIME_HEADER: &str = "x-processing-time";
+
+tokio::task_local! {
+    /// The id the request-id middleware minted (or echoed) for the request in
+    /// flight, so an error envelope carries the same id as the response header
+    /// — the Python service pinned one id on `request.state` for both.
+    static REQUEST_ID: String;
+}
+
+/// Run `future` with `id` as the current request id.
+pub(crate) async fn with_request_id<F: Future>(id: String, future: F) -> F::Output {
+    REQUEST_ID.scope(id, future).await
+}
+
+/// The current request id, when running inside [`with_request_id`].
+pub(crate) fn current_request_id() -> Option<String> {
+    REQUEST_ID.try_with(Clone::clone).ok()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -75,6 +95,12 @@ pub enum AppError {
     #[error("Async jobs are not configured")]
     JobsNotConfigured,
 
+    /// 429 — the async job queue is full, either for the caller's tenant
+    /// (`JOBS_MAX_QUEUED_PER_TENANT`) or across tenants
+    /// (`JOBS_MAX_QUEUED_GLOBAL`). Retry once the queue drains.
+    #[error("async job queue is full ({scope})")]
+    JobsQueueFull { scope: &'static str },
+
     /// 504 — the server-side transcription ceiling elapsed or the decode was
     /// cancelled (caller disconnect / job cancel).
     #[error("{0}")]
@@ -97,6 +123,7 @@ impl AppError {
             Self::ServiceUnavailable(_) | Self::LicenceUnavailable(_) | Self::JobsNotConfigured => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            Self::JobsQueueFull { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::GatewayTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -115,6 +142,7 @@ impl AppError {
             Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
             Self::LicenceUnavailable(_) => "license_unavailable",
             Self::JobsNotConfigured => "jobs_not_configured",
+            Self::JobsQueueFull { .. } => "jobs_queue_full",
             Self::GatewayTimeout(_) => "TIMEOUT",
             Self::Internal(_) => "INTERNAL_SERVER_ERROR",
         }
@@ -124,6 +152,7 @@ impl AppError {
         match self {
             Self::GpuBusy { retry_after_s, .. } => Some(*retry_after_s),
             Self::ServiceUnavailable(_) | Self::LicenceUnavailable(_) => Some(30),
+            Self::JobsQueueFull { .. } => Some(5),
             Self::JobsNotConfigured | Self::NotFound(_) | Self::PayloadTooLarge(_) => None,
             _ => None,
         }
@@ -157,7 +186,7 @@ impl IntoResponse for AppError {
             tracing::warn!(reason = %reason, "entitlement gate could not establish entitlement");
         }
         let status = self.status();
-        let request_id = uuid::Uuid::now_v7().to_string();
+        let request_id = current_request_id().unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let body = json!({
             "error": {
                 "code": self.code(),
@@ -275,5 +304,31 @@ mod tests {
         let too_large = AppError::PayloadTooLarge("too big".into());
         assert_eq!(too_large.status().as_u16(), 413);
         assert_eq!(too_large.code(), "PAYLOAD_TOO_LARGE");
+    }
+
+    #[test]
+    fn a_full_job_queue_is_429_with_retry_after() {
+        let full = AppError::JobsQueueFull { scope: "tenant" };
+        assert_eq!(full.status().as_u16(), 429);
+        assert_eq!(full.code(), "jobs_queue_full");
+        assert_eq!(full.retry_after(), Some(5));
+        assert!(full.to_string().contains("tenant"));
+    }
+
+    #[tokio::test]
+    async fn an_error_envelope_takes_the_request_id_the_middleware_pinned() {
+        let response = with_request_id("req-123".to_string(), async {
+            AppError::BadRequest("bad".into()).into_response()
+        })
+        .await;
+        assert_eq!(
+            response.headers().get(REQUEST_ID_HEADER).unwrap(),
+            "req-123"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["request_id"], "req-123");
     }
 }

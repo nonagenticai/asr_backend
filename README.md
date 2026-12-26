@@ -68,7 +68,12 @@ the `external-services/asr-backend-env` ConfigMap (+ the launchd secret).
 | `ASR_N_THREADS` | `4` | whisper.cpp CPU threads |
 | `ASR_MAX_AUDIO_BYTES` | `104857600` | upload cap; enforced on decoded audio for both multipart and `/v1/jobs` (413) |
 | `ASR_REQUEST_TIMEOUT_SECS` | `480` | server-side request ceiling |
-| `ASR_SERVICE_NAME` / `ASR_VERSION` / `ASR_DEVICE` | `asr-backend` / `0.1.0` / `metal` | `/health` identity |
+| `SERVICE_NAME` / `ASR_SERVICE_NAME` | `asr-backend` | `/health` identity (`ASR_SERVICE_NAME` wins) |
+| `VERSION` / `ASR_VERSION` | `0.1.0` | `/health` identity (`ASR_VERSION` wins) |
+| `ASR_DEVICE` | `metal` | `/health` identity |
+| `ENVIRONMENT` | `production` | `production` requires `CORS_ORIGINS` (refuses to boot without it) |
+| `CORS_ORIGINS` | empty | comma-separated browser origins allowed by CORS (credentials allowed, any method/header, exposes `X-Request-ID` and `X-Processing-Time`); preflight `OPTIONS` is answered before auth |
+| `ASR_LANGUAGE_DEFAULT` | empty | language used when a request omits `language` (empty = autodetect) |
 | `ENABLE_AUTH` | `true` | require a licence token; `true` with no `LICENSE_INTROSPECT_URL` refuses to boot |
 | `LICENSE_INTROSPECT_URL` | — | `POST /license/introspect` |
 | `AUTH_DELEGATING_SUBJECTS` | empty | service accounts allowed to stamp `X-Effective-Tenant-Id` (must be a non-nil UUID) |
@@ -82,10 +87,18 @@ the `external-services/asr-backend-env` ConfigMap (+ the launchd secret).
 | `JOBS_DATABASE_URL` | unset | this service's own Postgres DB (async jobs) |
 | `JOBS_TIMEOUT_ASR_SECS` | `ASR_REQUEST_TIMEOUT_SECS` | job deadline (outer timer adds a 30 s grace) |
 | `JOBS_RETENTION_SECS` | `3600` | finished-job row retention |
+| `JOBS_MAX_QUEUED_PER_TENANT` | `16` | queued + running jobs one tenant may hold; over the cap `POST /v1/jobs` answers `429 jobs_queue_full` (0 disables) |
+| `JOBS_MAX_QUEUED_GLOBAL` | `64` | queued jobs across all tenants; same `429 jobs_queue_full` (0 disables) |
 | `ASYNC_JOBS_KINDS` | `transcription` | enabled job kinds |
 | `METERING_REDIS_URL` | unset | cost-bus Redis (fire-and-forget XADD to `billing:costs`) |
 | `METERING_STREAM` | `billing:costs` | stream override |
-| `LOG_LEVEL` | `info` | tracing filter |
+| `LOG_LEVEL` | `info` | tracing filter when `RUST_LOG` is unset (`RUST_LOG` wins) |
+
+Every response carries `X-Request-ID` (the inbound header echoed, else a fresh
+uuid7; an error envelope's `request_id` is the same id), and non-probe
+responses carry `X-Processing-Time`. `POST /v1/jobs` validates `input` at
+enqueue (valid `audio_base64`, decoded size ≤ `ASR_MAX_AUDIO_BYTES`: 400/413
+before any row is stored) and enforces the two queue caps in one transaction.
 
 `ASR_VAD_ENABLED` was removed on 2026-11-14 and voice-activity detection is not
 implemented — no VAD is the design, not a gap.

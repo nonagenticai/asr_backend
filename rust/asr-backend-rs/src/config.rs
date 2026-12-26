@@ -26,6 +26,16 @@ pub struct Config {
     pub metering_redis_url: Option<String>,
     pub service_name: String,
     pub service_version: String,
+    /// `ENVIRONMENT` (default `production`, the Python service's default).
+    pub environment: String,
+    /// `CORS_ORIGINS`: comma-separated allowed browser origins. Required when
+    /// `ENVIRONMENT=production`, as it was for the Python service (Starlette's
+    /// CORSMiddleware built from this list); the live ConfigMap sets
+    /// `https://api.nonagentic.ai,https://studio.nonagentic.ai`.
+    pub cors_origins: Vec<String>,
+    /// `ASR_LANGUAGE_DEFAULT`: language used when a request omits `language`
+    /// (the Python service's `default_language`; empty = autodetect).
+    pub default_language: Option<String>,
     /// Reported by `/health`. whisper.cpp on these hosts is Metal-backed, which
     /// is what the field means; the Python service reported `unified` because
     /// MLX shares memory with the GPU.
@@ -70,6 +80,12 @@ pub struct Config {
     pub jobs_retention_secs: u64,
     /// `JOBS_TIMEOUT_ASR_SECS` (default `ASR_REQUEST_TIMEOUT_SECS`).
     pub jobs_timeout_secs: u64,
+    /// `JOBS_MAX_QUEUED_PER_TENANT` (default 16): queued + running jobs one
+    /// tenant may hold at once; 0 disables the cap.
+    pub jobs_max_queued_per_tenant: i64,
+    /// `JOBS_MAX_QUEUED_GLOBAL` (default 64): queued jobs across all tenants;
+    /// 0 disables the cap.
+    pub jobs_max_queued_global: i64,
     /// GPU admission lane `transcribe` — `GPU_LANE_TRANSCRIBE_*` overrides of
     /// the w2v_common defaults (1 active / 8 waiting / 60 s). Malformed values
     /// fail boot.
@@ -97,7 +113,52 @@ fn list_env(name: &str, default: &[&str]) -> Vec<String> {
     keys
 }
 
+/// Split a comma-separated origin list the way the Python service read
+/// `CORS_ORIGINS`: trim, drop empty entries.
+fn cors_origins_from(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The Python service raised at startup when `ENVIRONMENT=production` had no
+/// `CORS_ORIGINS`; keep that fail-closed rule so a production box can never
+/// silently answer browser requests without CORS headers.
+fn validate_cors(environment: &str, cors_origins: &[String]) -> Result<(), String> {
+    if environment.eq_ignore_ascii_case("production") && cors_origins.is_empty() {
+        return Err("CORS_ORIGINS is required when ENVIRONMENT=production \
+             (comma-separated allowed browser origins); refusing to boot"
+            .to_string());
+    }
+    Ok(())
+}
+
+/// The language a transcription runs in: the request's own `language` when it
+/// supplied one, else `ASR_LANGUAGE_DEFAULT` (the Python service's
+/// `default_language`), else autodetect (`None`).
+fn resolve_language(requested: Option<String>, default: Option<&str>) -> Option<String> {
+    requested
+        .filter(|language| !language.trim().is_empty())
+        .or_else(|| default.map(str::to_owned))
+}
+
+/// A non-negative integer env var, where 0 has meaning (cap disabled).
+fn non_negative_env(name: &str, default: i64) -> i64 {
+    var(name)
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= 0)
+        .unwrap_or(default)
+}
+
 impl Config {
+    /// See [`resolve_language`].
+    pub fn resolve_language(&self, requested: Option<String>) -> Option<String> {
+        resolve_language(requested, self.default_language.as_deref())
+    }
+
     pub fn from_env() -> Result<Self, String> {
         // Port 8812-equivalent discipline from the w2v rules: never default to
         // a port that something else on the box owns. 9201 is the ASR port the
@@ -145,6 +206,11 @@ impl Config {
         let transcribe_lane =
             LaneConfig::from_env(TRANSCRIBE_LANE, LaneConfig::transcribe_default())?;
 
+        let environment = var("ENVIRONMENT").unwrap_or_else(|| "production".to_string());
+        let cors_origins = cors_origins_from(env::var("CORS_ORIGINS").ok().as_deref());
+        validate_cors(&environment, &cors_origins)?;
+        let default_language = var("ASR_LANGUAGE_DEFAULT");
+
         Ok(Self {
             bind_addr,
             model_path: PathBuf::from(model_path),
@@ -157,8 +223,17 @@ impl Config {
             auth_enabled,
             license_introspect_url,
             metering_redis_url: var("METERING_REDIS_URL"),
-            service_name: var("ASR_SERVICE_NAME").unwrap_or_else(|| "asr-backend".to_string()),
-            service_version: var("ASR_VERSION").unwrap_or_else(|| "0.1.0".to_string()),
+            // The Python service read SERVICE_NAME / VERSION; keep the
+            // ASR_-prefixed names as higher-priority overrides.
+            service_name: var("ASR_SERVICE_NAME")
+                .or_else(|| var("SERVICE_NAME"))
+                .unwrap_or_else(|| "asr-backend".to_string()),
+            service_version: var("ASR_VERSION")
+                .or_else(|| var("VERSION"))
+                .unwrap_or_else(|| "0.1.0".to_string()),
+            environment,
+            cors_origins,
+            default_language,
             device: var("ASR_DEVICE").unwrap_or_else(|| "metal".to_string()),
             auth_delegating_subjects: var("AUTH_DELEGATING_SUBJECTS")
                 .map(|v| {
@@ -192,7 +267,58 @@ impl Config {
                 .unwrap_or_else(|| crate::jobs::kinds_from(None)),
             jobs_retention_secs,
             jobs_timeout_secs,
+            jobs_max_queued_per_tenant: non_negative_env("JOBS_MAX_QUEUED_PER_TENANT", 16),
+            jobs_max_queued_global: non_negative_env("JOBS_MAX_QUEUED_GLOBAL", 64),
             transcribe_lane,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_origins_are_split_trimmed_and_empty_entries_dropped() {
+        assert_eq!(
+            cors_origins_from(Some(
+                " https://api.example.com , ,https://studio.example.com "
+            )),
+            vec![
+                "https://api.example.com".to_string(),
+                "https://studio.example.com".to_string(),
+            ]
+        );
+        assert!(cors_origins_from(None).is_empty());
+        assert!(cors_origins_from(Some("  , ")).is_empty());
+    }
+
+    #[test]
+    fn production_requires_cors_origins_and_other_environments_may_omit_them() {
+        assert!(
+            validate_cors("production", &[]).is_err(),
+            "production without CORS_ORIGINS must refuse to boot like the Python service"
+        );
+        assert!(validate_cors("production", &["https://api.example.com".to_string()]).is_ok());
+        assert!(validate_cors("development", &[]).is_ok());
+        assert!(validate_cors("PRODUCTION", &[]).is_err());
+    }
+
+    #[test]
+    fn the_request_language_wins_then_the_configured_default_then_autodetect() {
+        assert_eq!(
+            resolve_language(Some("nl".into()), Some("en")),
+            Some("nl".to_string())
+        );
+        assert_eq!(
+            resolve_language(None, Some("en")),
+            Some("en".to_string()),
+            "ASR_LANGUAGE_DEFAULT applies when the request omits language"
+        );
+        assert_eq!(
+            resolve_language(Some("  ".into()), Some("en")),
+            Some("en".to_string())
+        );
+        assert_eq!(resolve_language(None, None), None);
     }
 }

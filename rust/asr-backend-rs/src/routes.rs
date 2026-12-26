@@ -76,6 +76,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         // cap itself is enforced on the decoded bytes and answers the JSON 413
         // envelope.
         .layer(DefaultBodyLimit::max(body_limit))
+        // CORS answers preflight OPTIONS before any handler or auth runs (the
+        // edge ext-authz filter forwards preflights expecting this); the
+        // request-id layer wraps it so every response — preflight included —
+        // carries X-Request-ID, and an error envelope reuses that id.
+        .layer(axum::middleware::from_fn_with_state(
+            crate::cors::CorsConfig::new(state.config.cors_origins.clone()),
+            crate::cors::cors_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            crate::cors::request_id_middleware,
+        ))
         .with_state(state)
 }
 
@@ -266,7 +277,7 @@ async fn transcribe_api(
     // timestamps entirely, which is most of the decode cost on a long file.
     let word_timestamps = form.word_timestamps.unwrap_or(true);
     let return_srt = form.return_srt.unwrap_or(false);
-    let language = form.language.clone();
+    let language = st.config.resolve_language(form.language.clone());
     let prompt = form.prompt.clone();
 
     let result = run(
@@ -317,7 +328,7 @@ async fn transcribe_openai(
         }
     }
 
-    let language = form.language.clone();
+    let language = st.config.resolve_language(form.language.clone());
     let prompt = form.prompt.clone();
     let result = run(
         &st,
@@ -511,10 +522,25 @@ pub(crate) async fn transcribe_audio(
             st.config.max_audio_bytes
         )));
     }
-    let audio =
-        tokio::task::spawn_blocking(move || crate::audio::decode_to_16k_mono(&raw, ext.as_deref()))
-            .await
-            .map_err(|e| AppError::Internal(format!("decode task failed: {e}")))??;
+    // The decoded-audio work counts against the same request ceiling as the
+    // queue wait and the decode (a pathological upload must not run past
+    // ASR_REQUEST_TIMEOUT_SECS while the handler waits on it).
+    let audio = match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || crate::audio::decode_to_16k_mono(&raw, ext.as_deref())),
+    )
+    .await
+    {
+        Ok(joined) => {
+            joined.map_err(|e| AppError::Internal(format!("decode task failed: {e}")))??
+        }
+        Err(_) => {
+            return Err(AppError::GatewayTimeout(format!(
+                "transcription did not finish within {} s (ASR_REQUEST_TIMEOUT_SECS)",
+                st.config.request_timeout_secs
+            )));
+        }
+    };
 
     let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let cancel_guard = CancelGuard::new(Arc::clone(&cancel));
