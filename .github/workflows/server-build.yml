@@ -87,4 +87,4 @@ jobs:
               --notes "Rolling arm64 build of asr-backend-rs from main; auto-deployed to mini2 by com.nonagentic.asr-deploy."
           fi
           gh release upload server-latest asr-backend-rs SHA256SUMS --clobber
-          gh release view server-latest --json tagName,assets,updatedAt
+          gh release view server-latest --json tagName,assets
