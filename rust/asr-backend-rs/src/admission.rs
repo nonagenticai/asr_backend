@@ -612,7 +612,9 @@ mod tests {
         assert_eq!(snap.rejected_timeout, 1);
         assert_eq!(snap.waiting, 0);
         assert_eq!(snap.active, 1);
-        assert_eq!(snap.wait_seconds_count, 1);
+        // Both the admitted first request (fast path) and the timed-out waiter
+        // observe a wait, matching w2v_common (which observes on every admission).
+        assert_eq!(snap.wait_seconds_count, 2);
     }
 
     #[tokio::test]
