@@ -1,18 +1,21 @@
 name: Server build
 
-# A deployable macOS arm64 binary for asr-backend-rs. Neither mini has a Rust
-# toolchain; the mini2 service runs the prebuilt `~/Movies/asr_backend/asr-backend-rs`
-# copied by hand. This produces that file on a GitHub-hosted Apple Silicon
-# runner (workflow_dispatch, or a `server-v*` tag), with pinned-toolchain
-# provenance, instead of relying on whichever dev Mac last built it.
+# The deployable macOS arm64 binary for asr-backend-rs. Neither mini has a
+# Rust toolchain: the mini2 service runs the prebuilt
+# `~/Movies/asr_backend/asr-backend-rs`, deployed automatically by the
+# host-config unit `com.nonagentic.asr-deploy` from this workflow's rolling
+# release `server-latest`. A push to main builds, checks the default `metal`
+# feature set, and republishes `server-latest` + SHA256SUMS; tags
+# `server-v*` and workflow_dispatch build the artifact only.
 on:
-  workflow_dispatch:
   push:
+    branches: [main]
     tags:
       - "server-v*"
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   macos-arm64:
@@ -25,6 +28,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.0"
+          components: rustfmt, clippy
 
       - name: Assert the runner is Apple Silicon
         run: |
@@ -32,7 +36,15 @@ jobs:
           uname -m
           [ "$(uname -m)" = "arm64" ] || { echo "::error::this job must build on arm64"; exit 1; }
 
-      - name: Build
+      - name: Format
+        working-directory: rust/asr-backend-rs
+        run: cargo fmt --check
+
+      - name: Clippy (deployed metal feature set)
+        working-directory: rust/asr-backend-rs
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build release
         working-directory: rust/asr-backend-rs
         run: cargo build --release --locked
 
@@ -44,8 +56,35 @@ jobs:
           file "$bin"
           file "$bin" | grep -q "Mach-O 64-bit executable arm64"
 
+      - name: Write checksum
+        run: |
+          set -euo pipefail
+          cd rust/asr-backend-rs/target/release
+          shasum -a 256 asr-backend-rs > SHA256SUMS
+          cat SHA256SUMS
+
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: asr-backend-rs-darwin-arm64
-          path: rust/asr-backend-rs/target/release/asr-backend-rs
+          path: |
+            rust/asr-backend-rs/target/release/asr-backend-rs
+            rust/asr-backend-rs/target/release/SHA256SUMS
           if-no-files-found: error
+
+      - name: Publish the rolling server-latest release
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd rust/asr-backend-rs/target/release
+          if ! gh release view server-latest >/dev/null 2>&1; then
+            gh release create server-latest \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "ASR server (latest main build)" \
+              --notes "Rolling arm64 build of asr-backend-rs from main; auto-deployed to mini2 by com.nonagentic.asr-deploy."
+          fi
+          gh release upload server-latest asr-backend-rs SHA256SUMS --clobber
+          gh release view server-latest --json tagName,assets,updatedAt

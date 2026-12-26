@@ -2755,7 +2755,7 @@ dependencies = [
 [[package]]
 name = "whisper-rs"
 version = "0.16.0"
-source = "git+https://codeberg.org/lynyx/whisper-rs?rev=a430c8deaa3f4858e45b88e3adbd4e74c16176d1#a430c8deaa3f4858e45b88e3adbd4e74c16176d1"
+source = "git+https://github.com/nonagenticai/whisper-rs?rev=a430c8deaa3f4858e45b88e3adbd4e74c16176d1#a430c8deaa3f4858e45b88e3adbd4e74c16176d1"
 dependencies = [
  "whisper-rs-sys",
 ]
@@ -2763,7 +2763,7 @@ dependencies = [
 [[package]]
 name = "whisper-rs-sys"
 version = "0.15.0"
-source = "git+https://codeberg.org/lynyx/whisper-rs?rev=a430c8deaa3f4858e45b88e3adbd4e74c16176d1#a430c8deaa3f4858e45b88e3adbd4e74c16176d1"
+source = "git+https://github.com/nonagenticai/whisper-rs?rev=a430c8deaa3f4858e45b88e3adbd4e74c16176d1#a430c8deaa3f4858e45b88e3adbd4e74c16176d1"
 dependencies = [
  "bindgen",
  "cfg-if",

@@ -14,21 +14,32 @@ By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Development setup
 
+The service is the Rust crate in `rust/asr-backend-rs` (whisper.cpp via
+`whisper-rs`, Metal on macOS). The former Python implementation was retired
+on 2026-12-26.
+
 ```bash
 git clone https://github.com/nonagenticai/asr_backend.git
-cd asr_backend
-uv sync --frozen
+cd asr_backend/rust/asr-backend-rs
 ```
 
 ## Tests and lint
 
 ```bash
-uv run pytest -q
-uv run ruff check . && uv run ruff format --check .
+cargo fmt --check
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo test --locked --no-default-features
 ```
 
-Both must pass before a pull request is ready for review. CI runs the same commands on
-GitHub-hosted runners; a local pass and a green CI run are the same gate.
+`--no-default-features` builds whisper.cpp for CPU so the suite runs on Linux
+CI. The DB-backed job tests need Postgres 19 via `JOBS_TEST_DATABASE_URL`
+(CI provides a throwaway database named `app_ci`). On macOS arm64 the default
+`metal` feature is the deployed build (`cargo build --release --locked`).
+
+CI (`ci-public.yml`) runs these on GitHub-hosted runners together with the
+secret scan, the no-private-refs check, and `cargo audit`. The arm64 release
+binary is produced and published by `server-build.yml` on every push to
+`main`.
 
 ## Branches and commits
 
