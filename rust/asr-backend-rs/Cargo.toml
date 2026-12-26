@@ -42,7 +42,7 @@ rubato = "1"
 audioadapter-buffers = "2"
 # Fire-and-forget metering to the Redis cost stream (METERING_REDIS_URL unset
 # means no-op, matching the Python emitters).
-redis = { version = "0.32", features = ["tokio-comp"] }
+redis = { version = "1.8", features = ["tokio-comp"] }
 # Licence introspection (LICENSE_INTROSPECT_URL). The Python service used
 # w2v_common's AuthMiddleware; this is the direct equivalent.
 #
