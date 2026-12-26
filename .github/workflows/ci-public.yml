@@ -60,13 +60,17 @@ jobs:
       - name: scan tracked files
         run: bash scripts/ci/no-private-refs.sh
 
+  # Job id/name `checks` is the context the `main` ruleset requires (it was
+  # the Python checks job until the Python runtime was retired 2026-12-26);
+  # it is now the Rust gate.
+  #
   # The Rust server is the only runtime. `--no-default-features` builds
   # whisper.cpp for CPU (no Metal on a hosted runner) and the unit tests
   # exercise the HTTP/job/auth/admission surface without the accelerator. A
   # throwaway Postgres 19 is provided for DB-backed job tests via
   # JOBS_TEST_DATABASE_URL. The deployed `metal` build is compiled by
   # server-build.yml on macOS arm64.
-  rust:
+  checks:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
