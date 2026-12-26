@@ -18,6 +18,16 @@ All notable changes to this project are documented here. The format follows
   `latency_ms`, `usage_extra`.
 
 ### Changed
+- Python parity restored: CORS from `CORS_ORIGINS` (production refuses to boot
+  without it; preflight `OPTIONS` answered before auth), `ASR_LANGUAGE_DEFAULT`
+  default language, `LOG_LEVEL` tracing fallback, `SERVICE_NAME` / `VERSION` /
+  `ENVIRONMENT` env names, `X-Request-ID` on every response (the error
+  envelope reuses it) and `X-Processing-Time` on non-probe responses.
+- Async job queue hardening: enqueue-time validation of `audio_base64` and
+  decoded size (400/413 before storing), env-tunable caps
+  `JOBS_MAX_QUEUED_PER_TENANT` (16) and `JOBS_MAX_QUEUED_GLOBAL` (64) checked
+  atomically with the insert (`429 jobs_queue_full` + `Retry-After`), and the
+  audio decode now runs inside the `ASR_REQUEST_TIMEOUT_SECS` deadline.
 - Authentication happens before `POST /v1/jobs` reads its body; tenant must be a
   non-nil UUID; `X-Effective-Tenant-Id` is validated.
 - Job worker is single-instance (Postgres advisory lock), closes the cancel

@@ -9,6 +9,7 @@ mod admission;
 mod audio;
 mod auth;
 mod config;
+mod cors;
 mod error;
 mod gpu_lock;
 mod jobs;
@@ -29,10 +30,27 @@ use crate::config::Config;
 use crate::routes::AppState;
 use crate::whisper::Engine;
 
+/// `RUST_LOG` wins; otherwise the Python service's `LOG_LEVEL` (e.g. `INFO`)
+/// sets the filter; otherwise `info`.
+fn log_filter() -> EnvFilter {
+    if let Ok(filter) = EnvFilter::try_from_default_env() {
+        return filter;
+    }
+    if let Some(level) = std::env::var("LOG_LEVEL")
+        .ok()
+        .map(|level| level.trim().to_ascii_lowercase())
+        .filter(|level| !level.is_empty())
+        && let Ok(filter) = EnvFilter::try_new(level)
+    {
+        return filter;
+    }
+    EnvFilter::new("info")
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(log_filter())
         .json()
         .init();
 
@@ -51,8 +69,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
         model = %config.model_path.display(),
         addr = %config.bind_addr,
+        service = %config.service_name,
+        version = %config.service_version,
+        environment = %config.environment,
         auth_enabled = config.auth_enabled,
         entitlement_gate = config.entitlement_gate_enabled,
+        cors_origins = config.cors_origins.len(),
+        default_language = config.default_language.as_deref().unwrap_or(""),
+        jobs_max_queued_per_tenant = config.jobs_max_queued_per_tenant,
+        jobs_max_queued_global = config.jobs_max_queued_global,
         lane_active = config.transcribe_lane.max_active,
         lane_waiting = config.transcribe_lane.max_waiting,
         lane_wait_s = config.transcribe_lane.max_wait_s,
@@ -77,6 +102,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config.jobs_kinds.clone(),
                 std::time::Duration::from_secs(config.jobs_retention_secs),
                 std::time::Duration::from_secs(config.jobs_timeout_secs),
+                config.jobs_max_queued_per_tenant,
+                config.jobs_max_queued_global,
             )
             .await
             {
