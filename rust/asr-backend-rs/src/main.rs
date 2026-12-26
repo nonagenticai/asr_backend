@@ -5,6 +5,7 @@
 //! same licence/metering semantics. The engine changes from `mlx-whisper`
 //! (Apple MLX) to whisper.cpp via `whisper-rs` with the Metal backend.
 
+mod admission;
 mod audio;
 mod auth;
 mod config;
@@ -22,15 +23,11 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
+use crate::admission::{AdmissionGate, TRANSCRIBE_LANE};
 use crate::auth::{EntitlementPolicy, LicenceGate};
 use crate::config::Config;
 use crate::routes::AppState;
 use crate::whisper::Engine;
-
-/// Whisper decodes are serialised behind this. Metal will accept several
-/// concurrent decodes and then thrash; on a 16 GiB mini that is an OOM rather
-/// than a slowdown. 2 matches the Python admission lane's max_active.
-const MAX_CONCURRENT_DECODES: usize = 2;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -56,14 +53,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr = %config.bind_addr,
         auth_enabled = config.auth_enabled,
         entitlement_gate = config.entitlement_gate_enabled,
+        lane_active = config.transcribe_lane.max_active,
+        lane_waiting = config.transcribe_lane.max_waiting,
+        lane_wait_s = config.transcribe_lane.max_wait_s,
         "loading Whisper model"
     );
 
-    let engine = Engine::load(&config.model_path, config.n_threads, MAX_CONCURRENT_DECODES)
-        .map_err(|e| {
-            tracing::error!(error = %e, "asr-backend-rs: engine load failed");
-            e
-        })?;
+    let admission = Arc::new(AdmissionGate::new(TRANSCRIBE_LANE, config.transcribe_lane));
+    let engine = Engine::load(
+        &config.model_path,
+        config.n_threads,
+        config.transcribe_lane.max_active,
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "asr-backend-rs: engine load failed");
+        e
+    })?;
 
     let jobs = match config.jobs_database_url.clone() {
         Some(url) if !config.jobs_kinds.is_empty() => {
@@ -133,10 +138,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let state = Arc::new(AppState {
-        metrics: crate::metrics::Metrics::default(),
+        metrics: Arc::new(crate::metrics::Metrics::default()),
         started: std::time::Instant::now(),
         engine,
         gate,
+        admission,
         config,
         jobs,
     });
@@ -146,8 +152,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&state.config.bind_addr).await?;
     tracing::info!(addr = %state.config.bind_addr, "asr-backend-rs listening");
 
+    let shutdown_state = Arc::clone(&state);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // Stop admitting new work while in-flight requests drain.
+            shutdown_state.admission.close();
+        })
         .await?;
     Ok(())
 }

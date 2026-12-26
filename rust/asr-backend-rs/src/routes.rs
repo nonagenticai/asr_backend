@@ -37,7 +37,9 @@ pub struct AppState {
     pub gate: LicenceGate,
     pub config: Config,
     /// Scrape counters — see `metrics.rs` for why this route must exist.
-    pub metrics: Metrics,
+    pub metrics: Arc<Metrics>,
+    /// GPU admission lane `transcribe` (w2v_common parity).
+    pub admission: Arc<crate::admission::AdmissionGate>,
     /// For `process_start_time_seconds`.
     pub started: std::time::Instant,
     /// Async transcription jobs (Postgres-backed); `None` when disabled.
@@ -46,6 +48,13 @@ pub struct AppState {
 
 pub fn router(state: Arc<AppState>) -> Router {
     let max = state.config.max_audio_bytes;
+    // The outer body limit must admit the base64-expanded JSON of a max-size
+    // audio file (`/v1/jobs`) plus the envelope; the exact audio cap is
+    // enforced after decoding in `Form::take_audio` / `jobs::execute`.
+    let body_limit = max
+        .saturating_mul(4)
+        .saturating_div(3)
+        .saturating_add(1024 * 1024);
     Router::new()
         .route("/health", get(health))
         .route("/health/live", get(health_live))
@@ -63,10 +72,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/jobs/{id}",
             get(crate::jobs::get).delete(crate::jobs::cancel),
         )
-        // The Python route enforced the cap itself and answered 413; axum's
-        // body limit answers 413 too, so the caller sees the same code for the
-        // same input.
-        .layer(DefaultBodyLimit::max(max))
+        // The outer layer is the coarse bound (see `body_limit`); the audio
+        // cap itself is enforced on the decoded bytes and answers the JSON 413
+        // envelope.
+        .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
 
@@ -92,6 +101,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         .gpu_lock_file
         .as_ref()
         .map(|_| st.metrics.gpu_lock_snapshot());
+    let admission = st.admission.snapshot();
     let body = st.metrics.render_full(
         st.started,
         &st.engine.model_name,
@@ -99,6 +109,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         &st.config.device,
         job_snapshot.as_deref(),
         lock_snapshot.as_ref(),
+        Some(&admission),
     );
     (
         [(
@@ -159,12 +170,17 @@ struct Form {
 }
 
 impl Form {
-    fn take_audio(self) -> Result<(Vec<u8>, Option<String>), AppError> {
+    fn take_audio(self, max_audio_bytes: usize) -> Result<(Vec<u8>, Option<String>), AppError> {
         let (bytes, ext) = self
             .file
             .ok_or_else(|| AppError::BadRequest("Empty audio payload".into()))?;
         if bytes.is_empty() {
             return Err(AppError::BadRequest("Empty audio payload".into()));
+        }
+        if bytes.len() > max_audio_bytes {
+            return Err(AppError::PayloadTooLarge(format!(
+                "audio payload exceeds ASR_MAX_AUDIO_BYTES ({max_audio_bytes} bytes)"
+            )));
         }
         Ok((bytes, ext))
     }
@@ -350,15 +366,97 @@ async fn transcribe_openai(
     Ok(body)
 }
 
-/// Decode, transcribe, meter, log — identical for both surfaces.
+/// Decode, transcribe, record, meter — identical for both sync surfaces.
 async fn run(
     st: &AppState,
     identity: &crate::auth::Identity,
     form: Form,
     opts: TranscribeOptions,
 ) -> Result<Transcript, AppError> {
-    let (raw, ext) = form.take_audio()?;
-    transcribe_audio(st, identity, raw, ext, opts, None).await
+    let (raw, ext) = form.take_audio(st.config.max_audio_bytes)?;
+    let started = std::time::Instant::now();
+    let result = match transcribe_audio(st, raw, ext, opts, None).await {
+        Ok(transcript) => transcript,
+        Err(err) => {
+            record_failure(&st.metrics, &err);
+            return Err(err);
+        }
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    record_success(
+        st,
+        identity,
+        result.duration,
+        result.language.as_deref(),
+        result.segments.len(),
+        latency_ms,
+    );
+    Ok(result)
+}
+
+/// Count one successful transcription and emit its cost event. Callers invoke
+/// this only after the outcome is final: for an async job that means AFTER
+/// `finish()` stored `succeeded` (a job a late DELETE turns into `cancelled`
+/// stores no result and must not be billed or counted).
+pub(crate) fn record_success(
+    st: &AppState,
+    identity: &crate::auth::Identity,
+    duration: f64,
+    language: Option<&str>,
+    segments: usize,
+    latency_ms: u64,
+) {
+    st.metrics.record(duration);
+    tracing::info!(
+        tenant_id = %identity.tenant_id,
+        licence_id = identity.licence_id.as_deref().unwrap_or(""),
+        subject_id = identity.subject_id.as_deref().unwrap_or(""),
+        duration_s = duration,
+        latency_ms,
+        segments,
+        "asr.transcribed"
+    );
+
+    // Fire-and-forget metering, mirroring w2v_common.metering: a metering
+    // failure must never fail a transcription that already succeeded.
+    if let Some(url) = st.config.metering_redis_url.clone() {
+        let metrics = Arc::clone(&st.metrics);
+        let event = crate::metering::CostEvent {
+            tenant_id: identity.tenant_id.clone(),
+            licence_id: identity.licence_id.clone(),
+            subject_id: identity.subject_id.clone(),
+            audio_seconds: duration,
+            latency_ms,
+            model: st.engine.model_name.clone(),
+            language: language.map(str::to_string),
+        };
+        tokio::spawn(async move {
+            if let Err(err) = crate::metering::emit_cost_event(&url, &event).await {
+                metrics.record_metering_failure();
+                tracing::warn!(error = %err, "metering: cost event emit failed");
+            }
+        });
+    }
+}
+
+/// Count a failed transcription. Admission refusals carry their own
+/// `gpu_admission_rejected_total`; client errors are not transcription
+/// failures; timeouts/cancels get their own counter.
+pub(crate) fn record_failure(metrics: &Metrics, err: &AppError) {
+    match err {
+        AppError::GatewayTimeout(message) => {
+            metrics.record_timeout();
+            tracing::warn!(error = %message, "asr.transcription timed out or was cancelled");
+        }
+        AppError::GpuBusy { .. }
+        | AppError::BadRequest(_)
+        | AppError::PayloadTooLarge(_)
+        | AppError::NotFound(_) => {}
+        other => {
+            metrics.record_failure();
+            tracing::warn!(error = %other, "asr.transcription failed");
+        }
+    }
 }
 
 /// Set the shared cancel flag unless disarmed (covers timeout and the caller
@@ -386,36 +484,89 @@ impl Drop for CancelGuard {
 }
 
 /// Decode + transcribe one uploaded clip under the server ceiling
-/// (`ASR_REQUEST_TIMEOUT_SECS`, default 480 s), serialised behind the shared
-/// mini2 GPU lock (`GPU_LOCK_FILE`). `cancel` lets a caller abort the decode
-/// (an async job cancelled via DELETE); without one a fresh flag is made and
-/// set on timeout or caller disconnect.
+/// (`ASR_REQUEST_TIMEOUT_SECS`, default 480 s, measured from entry so audio
+/// decode + queue + GPU-lock wait all count), admitted through the
+/// `transcribe` GPU lane and serialised behind the shared mini2 GPU lock
+/// (`GPU_LOCK_FILE`). `cancel` lets a caller abort the decode (an async job
+/// cancelled via DELETE); without one a fresh flag is made and set on timeout
+/// or caller disconnect.
+///
+/// The admission slot and GPU-lock guard are moved into the engine's blocking
+/// decode task, so they are released only when the decode really returns — not
+/// when a timeout or disconnect drops this future. Metrics/metering are NOT
+/// recorded here; callers do it once the outcome is known to be a success.
 pub(crate) async fn transcribe_audio(
     st: &AppState,
-    identity: &crate::auth::Identity,
     raw: Vec<u8>,
     ext: Option<String>,
     opts: TranscribeOptions,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Transcript, AppError> {
+    let entry = tokio::time::Instant::now();
+    let deadline = entry + Duration::from_secs(st.config.request_timeout_secs);
+
+    if raw.len() > st.config.max_audio_bytes {
+        return Err(AppError::PayloadTooLarge(format!(
+            "audio payload exceeds ASR_MAX_AUDIO_BYTES ({} bytes)",
+            st.config.max_audio_bytes
+        )));
+    }
     let audio =
         tokio::task::spawn_blocking(move || crate::audio::decode_to_16k_mono(&raw, ext.as_deref()))
             .await
             .map_err(|e| AppError::Internal(format!("decode task failed: {e}")))??;
 
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(st.config.request_timeout_secs);
-    let _gpu = if let Some(path) = st.config.gpu_lock_file.as_deref() {
+    let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let cancel_guard = CancelGuard::new(Arc::clone(&cancel));
+
+    let permit = match tokio::time::timeout_at(deadline, st.admission.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(crate::admission::AdmissionError::Busy { retry_after_s, .. })) => {
+            return Err(AppError::GpuBusy {
+                lane: st.admission.lane().to_string(),
+                retry_after_s,
+            });
+        }
+        Ok(Err(crate::admission::AdmissionError::Closed)) => {
+            return Err(AppError::ServiceUnavailable(
+                "GPU admission gate is shutting down".into(),
+            ));
+        }
+        Err(_) => {
+            return Err(AppError::GatewayTimeout(format!(
+                "transcription did not finish within {} s (ASR_REQUEST_TIMEOUT_SECS)",
+                st.config.request_timeout_secs
+            )));
+        }
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        permit.release_without_record();
+        return Err(AppError::GatewayTimeout(
+            "transcription was cancelled".into(),
+        ));
+    }
+
+    let gpu_guard = if let Some(path) = st.config.gpu_lock_file.as_deref() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            permit.release_without_record();
+            return Err(AppError::GatewayTimeout(format!(
+                "transcription did not finish within {} s (ASR_REQUEST_TIMEOUT_SECS)",
+                st.config.request_timeout_secs
+            )));
+        }
         let wait = Duration::from_secs(st.config.gpu_lock_wait_secs).min(remaining);
-        match crate::gpu_lock::acquire(path, wait, Some(&st.metrics)).await {
+        match crate::gpu_lock::acquire(path, wait, Some(st.metrics.as_ref())).await {
             Ok(guard) => Some(guard),
             Err(crate::gpu_lock::GpuLockError::Busy(wait)) => {
+                permit.release_without_record();
                 return Err(AppError::ServiceUnavailable(format!(
                     "ASR GPU lock busy for {wait:?} ({path})"
                 )));
             }
             Err(crate::gpu_lock::GpuLockError::Io(e)) => {
+                permit.release_without_record();
                 return Err(AppError::ServiceUnavailable(format!(
                     "ASR GPU lock error: {e}"
                 )));
@@ -425,17 +576,15 @@ pub(crate) async fn transcribe_audio(
         None
     };
 
-    let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let guard = CancelGuard::new(Arc::clone(&cancel));
-    let started = std::time::Instant::now();
     let result = match tokio::time::timeout_at(
         deadline,
-        st.engine.transcribe(audio, opts, Arc::clone(&cancel)),
+        st.engine
+            .transcribe(audio, opts, Arc::clone(&cancel), (permit, gpu_guard)),
     )
     .await
     {
         Ok(Ok(transcript)) => {
-            guard.disarm();
+            cancel_guard.disarm();
             transcript
         }
         Ok(Err(err)) => return Err(err),
@@ -446,28 +595,6 @@ pub(crate) async fn transcribe_audio(
             )));
         }
     };
-    let latency_ms = started.elapsed().as_millis() as u64;
-
-    st.metrics.record(result.duration);
-
-    tracing::info!(
-        tenant_id = %identity.tenant_id,
-        licence_id = identity.licence_id.as_deref().unwrap_or(""),
-        duration_s = result.duration,
-        latency_ms,
-        segments = result.segments.len(),
-        "asr.transcribed"
-    );
-
-    // Fire-and-forget metering, mirroring w2v_common.metering: a metering
-    // failure must never fail a transcription that already succeeded.
-    if let Some(url) = st.config.metering_redis_url.clone() {
-        let tenant = identity.tenant_id.clone();
-        let secs = result.duration;
-        tokio::spawn(async move {
-            crate::metering::emit_cost_event(&url, &tenant, secs).await;
-        });
-    }
 
     Ok(result)
 }

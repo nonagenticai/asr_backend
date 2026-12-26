@@ -50,6 +50,13 @@ pub struct Metrics {
     /// Audio seconds accepted for transcription, in milliseconds (integer
     /// atomics; the exposition divides).
     pub audio_millis: AtomicU64,
+    /// Requests that ended at the server-side ceiling (`504 TIMEOUT` / cancel).
+    pub transcription_timeouts: AtomicU64,
+    /// Transcription failures that were not an admission rejection or a
+    /// timeout (5xx errors, decode failures, job input errors).
+    pub transcription_failures: AtomicU64,
+    /// Async cost-event emits that failed (Redis unavailable / XADD refused).
+    pub metering_emit_failures: AtomicU64,
     /// Shared mini2 GPU-lock wait histogram / timeout / error counters.
     gpu_lock: Mutex<GpuLockCounters>,
 }
@@ -59,6 +66,18 @@ impl Metrics {
         self.transcriptions.fetch_add(1, Ordering::Relaxed);
         self.audio_millis
             .fetch_add((audio_seconds.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_timeout(&self) {
+        self.transcription_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(&self) {
+        self.transcription_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_metering_failure(&self) {
+        self.metering_emit_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     fn lock_gpu_lock(&self) -> MutexGuard<'_, GpuLockCounters> {
@@ -120,6 +139,7 @@ impl Metrics {
         device: &str,
         jobs: Option<&[(String, crate::jobs::JobKindMetrics)]>,
         gpu_lock: Option<&GpuLockSnapshot>,
+        admission: Option<&crate::admission::AdmissionSnapshot>,
     ) -> String {
         let since_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -156,6 +176,21 @@ impl Metrics {
         out.push_str("# HELP asr_audio_seconds_total Audio seconds transcribed.\n");
         out.push_str("# TYPE asr_audio_seconds_total counter\n");
         out.push_str(&format!("asr_audio_seconds_total {audio_seconds:.3}\n"));
+
+        let timeouts = self.transcription_timeouts.load(Ordering::Relaxed);
+        let failures = self.transcription_failures.load(Ordering::Relaxed);
+        let metering_failures = self.metering_emit_failures.load(Ordering::Relaxed);
+        out.push_str("# HELP asr_transcription_timeouts_total Transcriptions that hit the server-side timeout or were cancelled.\n");
+        out.push_str("# TYPE asr_transcription_timeouts_total counter\n");
+        out.push_str(&format!("asr_transcription_timeouts_total {timeouts}\n"));
+        out.push_str("# HELP asr_transcription_failures_total Transcriptions that failed for a reason other than admission refusal or timeout.\n");
+        out.push_str("# TYPE asr_transcription_failures_total counter\n");
+        out.push_str(&format!("asr_transcription_failures_total {failures}\n"));
+        out.push_str("# HELP asr_metering_emit_failures_total Cost-event emits that failed.\n");
+        out.push_str("# TYPE asr_metering_emit_failures_total counter\n");
+        out.push_str(&format!(
+            "asr_metering_emit_failures_total {metering_failures}\n"
+        ));
 
         if let Some(jobs) = jobs {
             out.push_str(
@@ -240,6 +275,74 @@ impl Metrics {
                 lock.errors_total
             ));
         }
+
+        if let Some(admission) = admission {
+            let lane = label_value(admission.lane);
+            out.push_str("# HELP gpu_admission_active Requests currently holding a GPU lane slot (work in flight).\n");
+            out.push_str("# TYPE gpu_admission_active gauge\n");
+            out.push_str(&format!(
+                "gpu_admission_active{{lane=\"{lane}\"}} {}\n",
+                admission.active
+            ));
+            out.push_str(
+                "# HELP gpu_admission_waiting Requests currently queued for a GPU lane slot.\n",
+            );
+            out.push_str("# TYPE gpu_admission_waiting gauge\n");
+            out.push_str(&format!(
+                "gpu_admission_waiting{{lane=\"{lane}\"}} {}\n",
+                admission.waiting
+            ));
+            out.push_str("# HELP gpu_admission_rejected_total Requests refused by a GPU lane with 503, by reason (full|timeout).\n");
+            out.push_str("# TYPE gpu_admission_rejected_total counter\n");
+            out.push_str(&format!(
+                "gpu_admission_rejected_total{{lane=\"{lane}\",reason=\"full\"}} {}\n",
+                admission.rejected_full
+            ));
+            out.push_str(&format!(
+                "gpu_admission_rejected_total{{lane=\"{lane}\",reason=\"timeout\"}} {}\n",
+                admission.rejected_timeout
+            ));
+            out.push_str("# HELP gpu_admission_wait_seconds Time from arrival at a GPU lane to admission (or timeout rejection).\n");
+            out.push_str("# TYPE gpu_admission_wait_seconds histogram\n");
+            for (bound, count) in &admission.wait_buckets {
+                out.push_str(&format!(
+                    "gpu_admission_wait_seconds_bucket{{lane=\"{lane}\",le=\"{}\"}} {count}\n",
+                    format_bound(*bound)
+                ));
+            }
+            out.push_str(&format!(
+                "gpu_admission_wait_seconds_bucket{{lane=\"{lane}\",le=\"+Inf\"}} {}\n",
+                admission.wait_seconds_count
+            ));
+            out.push_str(&format!(
+                "gpu_admission_wait_seconds_sum{{lane=\"{lane}\"}} {}\n",
+                trim_float(admission.wait_seconds_sum)
+            ));
+            out.push_str(&format!(
+                "gpu_admission_wait_seconds_count{{lane=\"{lane}\"}} {}\n",
+                admission.wait_seconds_count
+            ));
+            out.push_str("# HELP gpu_admission_service_seconds Time a GPU lane slot was held (admission to release, i.e. the work itself).\n");
+            out.push_str("# TYPE gpu_admission_service_seconds histogram\n");
+            for (bound, count) in &admission.service_buckets {
+                out.push_str(&format!(
+                    "gpu_admission_service_seconds_bucket{{lane=\"{lane}\",le=\"{}\"}} {count}\n",
+                    format_bound(*bound)
+                ));
+            }
+            out.push_str(&format!(
+                "gpu_admission_service_seconds_bucket{{lane=\"{lane}\",le=\"+Inf\"}} {}\n",
+                admission.service_seconds_count
+            ));
+            out.push_str(&format!(
+                "gpu_admission_service_seconds_sum{{lane=\"{lane}\"}} {}\n",
+                trim_float(admission.service_seconds_sum)
+            ));
+            out.push_str(&format!(
+                "gpu_admission_service_seconds_count{{lane=\"{lane}\"}} {}\n",
+                admission.service_seconds_count
+            ));
+        }
         out
     }
 }
@@ -287,6 +390,7 @@ mod tests {
             "metal",
             None,
             None,
+            None,
         );
         assert!(body.contains(
             "asr_backend_info{version=\"0.1.0\",model=\"ggml-large-v3-turbo-q5_0\",device=\"metal\"} 1"
@@ -323,9 +427,17 @@ mod tests {
     fn async_job_families_render_only_when_jobs_are_configured() {
         use crate::jobs::JobKindMetrics;
         let m = Metrics::default();
-        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None);
+        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None, None);
         assert_eq!(
-            time_stable(&m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None)),
+            time_stable(&m.render_full(
+                Instant::now(),
+                "model",
+                "0.1.0",
+                "metal",
+                None,
+                None,
+                None
+            )),
             time_stable(&base)
         );
         let jobs = vec![(
@@ -339,7 +451,15 @@ mod tests {
                 cancelled_total: 2,
             },
         )];
-        let body = m.render_full(Instant::now(), "model", "0.1.0", "metal", Some(&jobs), None);
+        let body = m.render_full(
+            Instant::now(),
+            "model",
+            "0.1.0",
+            "metal",
+            Some(&jobs),
+            None,
+            None,
+        );
         assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"queued\"} 1\n"));
         assert!(body.contains("asr_async_jobs{kind=\"transcription\",status=\"running\"} 2\n"));
         assert!(body.contains("asr_async_oldest_queued_seconds{kind=\"transcription\"} 30\n"));
@@ -352,12 +472,20 @@ mod tests {
     #[test]
     fn gpu_lock_families_render_only_when_configured() {
         let m = Metrics::default();
-        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None);
+        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None, None);
         assert!(!base.contains("asr_gpu_lock_"));
         // Recording without rendering keeps the no-lock body byte-identical.
         m.record_gpu_lock_wait(Duration::from_millis(200));
         assert_eq!(
-            time_stable(&m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None)),
+            time_stable(&m.render_full(
+                Instant::now(),
+                "model",
+                "0.1.0",
+                "metal",
+                None,
+                None,
+                None
+            )),
             time_stable(&base)
         );
         m.record_gpu_lock_timeout(Duration::from_millis(1000));
@@ -373,6 +501,7 @@ mod tests {
             "metal",
             None,
             Some(&snapshot),
+            None,
         );
         assert!(body.contains("asr_gpu_lock_wait_seconds_bucket{le=\"0.1\"} 0\n"));
         assert!(body.contains("asr_gpu_lock_wait_seconds_bucket{le=\"0.5\"} 1\n"));
@@ -382,5 +511,51 @@ mod tests {
         assert!(body.contains("asr_gpu_lock_wait_seconds_count 2\n"));
         assert!(body.contains("asr_gpu_lock_timeouts_total 1\n"));
         assert!(body.contains("asr_gpu_lock_errors_total 1\n"));
+    }
+
+    #[test]
+    fn gpu_admission_families_render_with_the_w2v_names() {
+        use crate::admission::{AdmissionGate, TRANSCRIBE_LANE};
+        let gate = AdmissionGate::new(
+            TRANSCRIBE_LANE,
+            crate::admission::LaneConfig::transcribe_default(),
+        );
+        let snapshot = gate.snapshot();
+        let m = Metrics::default();
+        let base = m.render_full(Instant::now(), "model", "0.1.0", "metal", None, None, None);
+        assert!(!base.contains("gpu_admission_"));
+        let body = m.render_full(
+            Instant::now(),
+            "model",
+            "0.1.0",
+            "metal",
+            None,
+            None,
+            Some(&snapshot),
+        );
+        for line in [
+            "gpu_admission_active{lane=\"transcribe\"} 0\n",
+            "gpu_admission_waiting{lane=\"transcribe\"} 0\n",
+            "gpu_admission_rejected_total{lane=\"transcribe\",reason=\"full\"} 0\n",
+            "gpu_admission_rejected_total{lane=\"transcribe\",reason=\"timeout\"} 0\n",
+            "gpu_admission_wait_seconds_bucket{lane=\"transcribe\",le=\"0.005\"} 0\n",
+            "gpu_admission_wait_seconds_bucket{lane=\"transcribe\",le=\"+Inf\"} 0\n",
+            "gpu_admission_service_seconds_bucket{lane=\"transcribe\",le=\"600\"} 0\n",
+            "gpu_admission_service_seconds_count{lane=\"transcribe\"} 0\n",
+        ] {
+            assert!(body.contains(line), "missing {line:?}");
+        }
+        for name in [
+            "gpu_admission_active",
+            "gpu_admission_waiting",
+            "gpu_admission_rejected_total",
+            "gpu_admission_wait_seconds",
+            "gpu_admission_service_seconds",
+        ] {
+            assert!(
+                body.contains(&format!("# TYPE {name} ")),
+                "{name} has no TYPE"
+            );
+        }
     }
 }

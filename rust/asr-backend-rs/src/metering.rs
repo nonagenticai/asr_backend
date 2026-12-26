@@ -69,7 +69,21 @@ fn tenant_level_project_id(tenant: uuid::Uuid) -> uuid::Uuid {
     uuid::Uuid::from_u128(((b & lo) << 4) | ((b >> 4) & lo))
 }
 
-/// The Redis field set.
+/// One metered transcription, with everything the canonical w2v cost event
+/// carries. Owned strings so the fire-and-forget task can move it into
+/// `tokio::spawn`.
+#[derive(Debug, Clone)]
+pub struct CostEvent {
+    pub tenant_id: String,
+    pub licence_id: Option<String>,
+    pub subject_id: Option<String>,
+    pub audio_seconds: f64,
+    pub latency_ms: u64,
+    pub model: String,
+    pub language: Option<String>,
+}
+
+/// The Redis field set — the w2v_common cost_bus contract.
 ///
 /// `input_tokens` is whole seconds of audio because that is the unit the
 /// mlx-whisper pricing row converts (`283.33333333 / 1M` seconds, output 0);
@@ -79,60 +93,73 @@ fn tenant_level_project_id(tenant: uuid::Uuid) -> uuid::Uuid {
 /// instead of landing on billing's `NULL_PROJECT_ID` sentinel (the
 /// `BillingProjectAttributionCoverageRegressed` rows). `timestamp` is the
 /// producer's event time, without which billing falls back to `created_at`.
-fn cost_fields(
-    tenant_id: &str,
-    audio_seconds: f64,
-    timestamp: &str,
-) -> Vec<(&'static str, String)> {
-    let project_id = uuid::Uuid::parse_str(tenant_id.trim())
+/// `event_key` is the producer-minted idempotency key billing's inbox dedupes
+/// on; `license_id`/`subject_id` are the attribution fields w2v_common sends.
+fn cost_fields(event: &CostEvent, timestamp: &str) -> Vec<(&'static str, String)> {
+    let tenant_id = event.tenant_id.trim();
+    let project_id = uuid::Uuid::parse_str(tenant_id)
         .map(tenant_level_project_id)
         .map(|p| p.to_string())
         .unwrap_or_default();
+    let usage_extra = serde_json::json!({
+        "unit": "seconds",
+        "duration_s": event.audio_seconds,
+        "language": event.language.clone().unwrap_or_default(),
+    })
+    .to_string();
     vec![
+        ("event_key", uuid::Uuid::now_v7().to_string()),
         ("service_key", SERVICE_KEY.to_string()),
+        ("cost_source", SERVICE_KEY.to_string()),
         ("provider", PROVIDER.to_string()),
-        ("tenant_id", tenant_id.trim().to_string()),
+        ("model", event.model.clone()),
+        ("served_model", event.model.clone()),
+        ("tenant_id", tenant_id.to_string()),
+        ("license_id", event.licence_id.clone().unwrap_or_default()),
+        ("subject_id", event.subject_id.clone().unwrap_or_default()),
+        ("app_id", String::new()),
         ("project_id", project_id),
         ("timestamp", timestamp.to_string()),
         // Advisory only: billing recomputes the authoritative cost from
         // provider_pricing, exactly as it does for the Python provider.
         ("cost_usd", "0.0".to_string()),
-        ("input_tokens", format!("{:.0}", audio_seconds.round())),
+        (
+            "input_tokens",
+            format!("{:.0}", event.audio_seconds.round()),
+        ),
         ("output_tokens", "0".to_string()),
+        ("latency_ms", event.latency_ms.to_string()),
+        ("provider_request_id", String::new()),
+        ("usage_extra", usage_extra),
         ("unit", "audio_second".to_string()),
-        ("quantity", format!("{audio_seconds:.3}")),
+        ("quantity", format!("{:.3}", event.audio_seconds)),
     ]
 }
 
-pub async fn emit_cost_event(redis_url: &str, tenant_id: &str, audio_seconds: f64) {
-    if !is_billable_tenant(tenant_id) {
+/// Emit one cost event. Returns `Err` when the event could not be written so
+/// the caller can count it (`asr_metering_emit_failures_total`) and log it; a
+/// real-tenant guard that skips emitting is `Ok(())` by design.
+pub async fn emit_cost_event(redis_url: &str, event: &CostEvent) -> Result<(), String> {
+    if !is_billable_tenant(&event.tenant_id) {
         tracing::debug!(
-            tenant_id,
+            tenant_id = %event.tenant_id,
             "metering: no real tenant on this request; cost event not emitted"
         );
-        return;
+        return Ok(());
     }
 
-    let client = match redis::Client::open(redis_url) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "metering: could not build redis client");
-            return;
-        }
-    };
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "metering: redis unavailable");
-            return;
-        }
-    };
+    let client =
+        redis::Client::open(redis_url).map_err(|e| format!("could not build redis client: {e}"))?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| format!("redis unavailable: {e}"))?;
 
     let stream = stream_name(std::env::var("METERING_STREAM").ok().as_deref());
     // The event time, with an explicit `Z` offset. Billing accepts a `Z`, refuses
     // a naive value, and counts every fallback to `created_at`.
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let fields = cost_fields(tenant_id, audio_seconds, &timestamp);
+    let fields = cost_fields(event, &timestamp);
 
     let res: redis::RedisResult<String> = redis::cmd("XADD")
         .arg(&stream)
@@ -141,9 +168,8 @@ pub async fn emit_cost_event(redis_url: &str, tenant_id: &str, audio_seconds: f6
         .query_async(&mut conn)
         .await;
 
-    if let Err(e) = res {
-        tracing::warn!(error = %e, stream = %stream, "metering: XADD failed");
-    }
+    res.map(|_| ())
+        .map_err(|e| format!("XADD to {stream} failed: {e}"))
 }
 
 #[cfg(test)]
@@ -211,11 +237,16 @@ mod tests {
 
     #[test]
     fn the_payload_carries_what_billing_requires() {
-        let fields = cost_fields(
-            "0190c3a1-6a4e-7f0a-9c1d-2b3e4f5a6b7c",
-            60.0,
-            "2026-11-27T07:00:00.000Z",
-        );
+        let event = CostEvent {
+            tenant_id: "0190c3a1-6a4e-7f0a-9c1d-2b3e4f5a6b7c".into(),
+            licence_id: Some("0ff0b5b0-3a63-46c6-955a-78434e9f529f".into()),
+            subject_id: Some("8382f0b3-c082-4f97-8d47-120ce5a18e05".into()),
+            audio_seconds: 60.0,
+            latency_ms: 1234,
+            model: "ggml-large-v3-turbo-q5_0".into(),
+            language: Some("en".into()),
+        };
+        let fields = cost_fields(&event, "2026-11-27T07:00:00.000Z");
         let get = |name: &str| {
             fields
                 .iter()
@@ -231,10 +262,33 @@ mod tests {
         );
         // The service key billing reads (it ignores a `service` field).
         assert_eq!(get("service_key"), Some("w2v-asr"));
+        assert_eq!(get("cost_source"), Some("w2v-asr"));
+        // Attribution fields w2v_common sends; billing's inbox dedupes on event_key.
+        assert_eq!(
+            get("license_id"),
+            Some("0ff0b5b0-3a63-46c6-955a-78434e9f529f")
+        );
+        assert_eq!(
+            get("subject_id"),
+            Some("8382f0b3-c082-4f97-8d47-120ce5a18e05")
+        );
+        assert_eq!(get("app_id"), Some(""));
+        assert!(
+            get("event_key").is_some_and(|key| uuid::Uuid::parse_str(key).is_ok()),
+            "event_key must be a uuid"
+        );
         // 60 s of audio prices as 60 whole seconds against the mlx-whisper row.
         assert_eq!(get("input_tokens"), Some("60"));
         assert_eq!(get("output_tokens"), Some("0"));
         assert_eq!(get("cost_usd"), Some("0.0"));
+        assert_eq!(get("latency_ms"), Some("1234"));
+        assert_eq!(get("model"), Some("ggml-large-v3-turbo-q5_0"));
+        assert_eq!(get("served_model"), Some("ggml-large-v3-turbo-q5_0"));
+        assert!(
+            get("usage_extra").is_some_and(|u| u.contains("\"duration_s\":60.0")),
+            "usage_extra carries duration/language: {:?}",
+            get("usage_extra")
+        );
         // The project axis: the tenant's own derived project, never the sentinel.
         let expected_project = tenant_level_project_id(
             uuid::Uuid::parse_str("0190c3a1-6a4e-7f0a-9c1d-2b3e4f5a6b7c").unwrap(),
