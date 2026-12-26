@@ -131,6 +131,7 @@ impl Metrics {
     /// Render the full exposition. The async-job and GPU-lock families are
     /// rendered ONLY when configured, so a host without that subsystem keeps
     /// the body byte-identical to before the family existed.
+    #[allow(clippy::too_many_arguments)] // one explicit snapshot per family keeps the tests readable
     pub fn render_full(
         &self,
         started: Instant,

@@ -295,14 +295,15 @@ impl AdmissionGate {
             if st.closed {
                 return Err(AdmissionError::Closed);
             }
-            if st.active < self.config.max_active && st.waiting == 0 {
-                if let Ok(permit) = Arc::clone(&self.sem).try_acquire_owned() {
-                    st.active += 1;
-                    st.wait
-                        .observe(arrival.elapsed().as_secs_f64(), WAIT_BUCKETS);
-                    drop(st);
-                    return Ok(AdmissionPermit::new(Arc::clone(self), permit, arrival));
-                }
+            if st.active < self.config.max_active
+                && st.waiting == 0
+                && let Ok(permit) = Arc::clone(&self.sem).try_acquire_owned()
+            {
+                st.active += 1;
+                st.wait
+                    .observe(arrival.elapsed().as_secs_f64(), WAIT_BUCKETS);
+                drop(st);
+                return Ok(AdmissionPermit::new(Arc::clone(self), permit, arrival));
             }
         }
 
@@ -313,14 +314,15 @@ impl AdmissionGate {
             }
             // The fast path failed: either the lane is full or a queue exists.
             // Re-check that a slot did not free between the two locks.
-            if st.active < self.config.max_active && st.waiting == 0 {
-                if let Ok(permit) = Arc::clone(&self.sem).try_acquire_owned() {
-                    st.active += 1;
-                    st.wait
-                        .observe(arrival.elapsed().as_secs_f64(), WAIT_BUCKETS);
-                    drop(st);
-                    return Ok(AdmissionPermit::new(Arc::clone(self), permit, arrival));
-                }
+            if st.active < self.config.max_active
+                && st.waiting == 0
+                && let Ok(permit) = Arc::clone(&self.sem).try_acquire_owned()
+            {
+                st.active += 1;
+                st.wait
+                    .observe(arrival.elapsed().as_secs_f64(), WAIT_BUCKETS);
+                drop(st);
+                return Ok(AdmissionPermit::new(Arc::clone(self), permit, arrival));
             }
             if st.waiting >= self.config.max_waiting {
                 let position = st.waiting;
