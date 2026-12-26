@@ -36,10 +36,12 @@ symphonia = { version = "0.6", default-features = false, features = ["wav", "fla
 # whisper.cpp requires 16 kHz mono f32. symphonia decodes but does NOT resample,
 # and a hand-rolled linear resampler audibly degrades ASR. rubato is the
 # standard Rust SRC.
-rubato = "1"
-# rubato 1.x consumes/produces `audioadapter` buffers rather than slices. This is
-# the companion crate that provides them (already in rubato's own tree).
-audioadapter-buffers = "2"
+rubato = "5"
+# rubato 5.x consumes/produces `audioadapter` buffers rather than slices. This is
+# the companion crate that provides them. It must be the same `audioadapter`
+# major as rubato's own dependency (5), otherwise its `InterleavedSlice` does
+# not implement rubato's `Adapter`/`AdapterMut` traits.
+audioadapter-buffers = "5"
 # Fire-and-forget metering to the Redis cost stream (METERING_REDIS_URL unset
 # means no-op, matching the Python emitters).
 redis = { version = "1.8", features = ["tokio-comp"] }

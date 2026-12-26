@@ -120,18 +120,18 @@ pub fn decode_to_16k_mono(raw: &[u8], hint_ext: Option<&str>) -> Result<Vec<f32>
     resample_to_16k(&mono, sample_rate)
 }
 
-/// rubato 1.x replaced the slice-based `FftFixedInOut` with an adapter-based
-/// `Fft` plus a `FixedSync` mode, so both ends are wrapped in a mono
-/// interleaved adapter here. `FixedSync::Both` is the faithful mapping of the
-/// old "fixed in, fixed out" resampler, and `process_all_into_buffer` does the
-/// chunking, the final partial chunk and the resampler-delay trim that the
-/// hand-rolled chunk loop this replaces never did.
+/// rubato 5 uses an adapter-based `Fft` plus a `FixedSync` mode, so both ends
+/// are wrapped in a mono interleaved adapter here. `FixedSync::Both` is the
+/// faithful mapping of the old "fixed in, fixed out" resampler, and
+/// `process_all_into_buffer` does the chunking, the final partial chunk and the
+/// resampler-delay trim that the hand-rolled chunk loop this replaces never
+/// did. `Fft::new` picks the anti-alias window and sub-chunk count itself
+/// (rubato 5 dropped the explicit sub-chunks argument).
 fn resample_to_16k(samples: &[f32], from_rate: u32) -> Result<Vec<f32>, AppError> {
     let mut resampler = Fft::<f32>::new(
         from_rate as usize,
         TARGET_RATE as usize,
         1024, // chunk size in frames
-        1,    // sub-chunks: more of them only lowers the anti-alias cutoff
         1,    // mono
         FixedSync::Both,
     )
