@@ -68,7 +68,7 @@ ALTER TABLE async_job ADD COLUMN IF NOT EXISTS subject_id text;
 const WORKER_LOCK_KEY: i64 = 0x6173_725f_776f_726b; // "asr_work"
 /// Serialises the queue-cap check + insert (one transaction at a time), so two
 /// concurrent submitters cannot both observe a free slot and overshoot a cap.
-const ENQUEUE_LOCK_KEY: i64 = 0x6173_725f_656e71; // "asr_enq"
+const ENQUEUE_LOCK_KEY: i64 = 0x0061_7372_5f65_6e71; // "asr_enq"
 
 /// Outcome of an enqueue attempt: the new job id, or which cap refused it
 /// (`"tenant"` / `"global"`).
