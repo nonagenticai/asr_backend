@@ -120,8 +120,9 @@ tracked in issue #20 until a crates.io release carries the fix.
 ## Production deploy
 
 - `server-build.yml` builds the arm64 release on every push to `main` and
-  publishes the rolling GitHub Release `server-latest` with
-  `asr-backend-rs-darwin-arm64` + `SHA256SUMS`.
+  publishes the rolling GitHub Release `server-latest` with release assets
+  `asr-backend-rs` + `SHA256SUMS` (workflow artifact
+  `asr-backend-rs-darwin-arm64`).
 - On mini2, launchd `com.nonagentic.asr-deploy` (gitops host-config) polls the
   release, verifies the checksum, keeps the previous binary as
   `asr-backend-rs.prev` (ignored by git), atomically swaps

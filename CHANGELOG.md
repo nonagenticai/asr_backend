@@ -28,7 +28,8 @@ All notable changes to this project are documented here. The format follows
 - `whisper-rs` pinned to the org mirror `nonagenticai/whisper-rs`
   (`fix/abort-callback-trampoline`, rev `a430c8de`).
 - `server-build.yml` builds on every `main` push and publishes the rolling
-  `server-latest` release with a checksum; mini2 auto-deploys it.
+  `server-latest` release (assets `asr-backend-rs` + `SHA256SUMS`); mini2
+  auto-deploys it.
 
 ### Removed
 - The Python implementation (`src/`, `tests/`, `pyproject.toml`, `uv.lock`) and
